@@ -1,11 +1,14 @@
 """Configuration management for the Open Deep Research system."""
 
 import os
+from contextvars import ContextVar
 from enum import Enum
 from typing import Any, List, Literal, Optional
 
 from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel, Field
+
+frozen_task_settings: ContextVar[dict | None] = ContextVar("frozen_task_settings", default=None)
 
 
 class SearchAPI(Enum):
@@ -62,7 +65,7 @@ class Configuration(BaseModel):
         }
     )
     max_concurrent_research_units: int = Field(
-        default=5,
+        default=5, ge=1, le=20,
         metadata={
             "x_oap_ui_config": {
                 "type": "slider",
@@ -124,6 +127,11 @@ class Configuration(BaseModel):
     max_search_queries: int = Field(default=4, ge=0, le=100, description="Shared logical Tavily query slots per research execution; transport retries reuse a slot")
     max_search_results: int = Field(default=3, ge=1, le=10, description="Maximum Tavily results per query")
     artifacts_dir: str = Field(default=".research_tasks", description="Local task evidence and query budget storage")
+    task_timeout_seconds: float = Field(default=1200, gt=0, le=14400)
+    max_model_calls: int = Field(default=60, ge=1, le=1000)
+    quality_min_sources: int = Field(default=3, ge=1, le=30)
+    max_quality_revisions: int = Field(default=1, ge=0, le=2)
+    summary_timeout_seconds: float = Field(default=20, gt=0, le=120)
     openai_base_url: Optional[str] = Field(
         default=None,
         description="Base URL for OpenAI-compatible models, including the /v1 path when required. Applies only to models prefixed with openai:.",
@@ -253,9 +261,10 @@ class Configuration(BaseModel):
     ) -> "Configuration":
         """Create a Configuration instance from a RunnableConfig."""
         configurable = config.get("configurable", {}) if config else {}
+        frozen = frozen_task_settings.get()
         field_names = list(cls.model_fields.keys())
         values: dict[str, Any] = {
-            field_name: os.environ.get(field_name.upper(), configurable.get(field_name))
+            field_name: frozen.get(field_name, configurable.get(field_name)) if frozen is not None else os.environ.get(field_name.upper(), configurable.get(field_name))
             for field_name in field_names
         }
         return cls(**{k: v for k, v in values.items() if v is not None})

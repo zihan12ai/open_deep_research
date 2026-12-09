@@ -2,13 +2,15 @@
 
 基于 [LangChain Open Deep Research](https://github.com/langchain-ai/open_deep_research) 改造的研究 Agent，用于实现“长时运行的研究数字员工”开发题。用户给出研究目标，Agent 自主拆解主题、搜索和阅读资料，并生成带来源的 Markdown 报告。
 
-本阶段完成 OpenAI 兼容中转站适配、本地启动验证，以及模型调用时限、有限重试、Tavily 查询预算和本地证据保存。完整图检查点持久化、跨进程恢复与任务调度属于后续实现范围。
+这是单机可运行的最小版本：支持 OpenAI 兼容中转站、自主搜索与阅读、保存笔记、SQLite 检查点、任务中断恢复、累计执行预算和有界的质量反馈。可以通过命令行使用，也保留上游 Studio 入口。
 
 ## 题目与设计
 
 - [开发题目原件（PDF）](研究数字员工开发测试题.pdf)
 - [题目内容（Markdown）](docs/task.md)
-- [设计草案与后续验收计划](docs/design.md)
+- [设计说明与技术取舍](docs/design.md)
+- [笔试要求映射与验收步骤](docs/acceptance.md)
+- [真实研究报告与结果说明](examples/reports/README.md)
 - [上游原始 README](README.upstream.md)
 
 题目要求实现一个可运行的最小版本：自主研究，调用搜索、资料读取和中间成果保存能力，考虑长任务故障与中断，支持执行过程分析，并划分岗位能力与公共基础能力。题目允许使用现有框架及 AI 编程工具，建议开发时间为 1–2 天。
@@ -25,7 +27,10 @@
 | 调用时限、有限重试、明确的失败状态 | 已实现并使用超时、524、401 和取消进行故障注入验证 |
 | 研究资料与中间产物 | 搜索原文、工具返回、压缩前笔记和报告按执行 ID 保存到本地 |
 | Tavily 查询预算 | SQLite 原子计数，多个研究员共享查询额度 |
-| 跨进程恢复、调度与完整任务审计 | 设计阶段，待实现 |
+| 读取网页与保存笔记 | Agent 可调用 `read_url`、`save_note`，校验来源并保存文件 |
+| 跨进程恢复与任务状态 | SQLite 检查点；嵌套研究过程中强制结束进程后恢复测试通过 |
+| 执行记录与质量反馈 | 有序事件、来源检查、结构化覆盖审查、有上限的补充研究；不足时标为部分完成 |
+| 跨机器调度、多租户隔离 | 单机最小版未实现 |
 
 ## 本地启动
 
@@ -87,14 +92,48 @@ GET_API_KEYS_FROM_CONFIG=false
 | `MAX_SEARCH_QUERIES` | `4` | 同一个研究执行的 Tavily 查询额度，网络重试复用同一额度 |
 | `MAX_SEARCH_RESULTS` | `3` | 单个 Tavily 查询的结果条数上限 |
 | `ARTIFACTS_DIR` | `.research_tasks` | 本地证据、失败记录与查询计数存储根目录 |
+| `TASK_TIMEOUT_SECONDS` | `1200` | 多次恢复累计的任务活动时限，离线时间不计入 |
+| `MAX_MODEL_CALLS` | `60` | 全任务模型尝试次数，包括重试与所有研究员 |
+| `QUALITY_MIN_SOURCES` | `3` | 最终报告的最少实际来源数 |
+| `MAX_QUALITY_REVISIONS` | `1` | 质量不足且还有查询额度时，允许的补充研究轮数 |
+| `SUMMARY_TIMEOUT_SECONDS` | `20` | 单篇网页摘要时限；暂时性失败时使用明确标记的原文摘录 |
 
 SDK 内部重试已关闭，由应用统一决定是否重试。超时、429 和部分 5xx 可有限重试；401、无效参数或结构化解析错误直接失败。取消会向上传播。工具总时限可能先于内部调用的重试次数上限到达。
 
+网页摘要是可降级步骤：单次暂时性失败后，记录失败并返回注明“未摘要”的原文摘录；鉴权和配置错误仍传播。恢复搜索工具时复用已保存的同查询结果，不重复占用逻辑查询额度。
+
 研究简报生成后，图状态中的 `research_execution_id` 标识本次研究。文件存放在 `ARTIFACTS_DIR/<执行 ID 的 SHA-256 前 32 位>/`：`search-*.json` 保存搜索返回原文，`tool-*.json` 保存工具返回，`notes-*.json` 保存压缩前笔记，`failure-*.json` 保存阶段、尝试序号、错误类型和状态码，`report-*.json` 保存最终 Markdown 内容。文件采用临时写入加原子替换，凭据按已配置值脱敏。
 
-搜索资料在摘要前保存，压缩失败后仍可检查。运行失败会向 LangGraph 抛出异常，而不是返回包含错误文本的成功报告。查询额度会持久化，失败请求的额度不退回；这是查询预算和资料留存能力，尚不代表完整研究任务支持重启恢复。原生搜索和外部 MCP 搜索暂不受此 Tavily 额度控制。
+搜索资料在摘要前保存，压缩失败后仍可检查。运行失败会向 LangGraph 抛出异常，而不是返回包含错误文本的成功报告。查询额度会持久化，失败请求的额度不退回；原生搜索和外部 MCP 搜索暂不受此 Tavily 额度控制。
 
-### 启动服务
+### 推荐：持久化命令行运行
+
+配置好 `.env` 后，创建研究任务：
+
+```bash
+uv run --locked python -m open_deep_research.runtime create "比较 Aider 和 OpenHands 的任务规划、工具使用和上下文管理，优先当前官方文档，输出带来源的中文 Markdown 报告。" --settings examples/research-task.json
+```
+
+将返回的 ID 替换到下面的 `TASK_ID`：
+
+```bash
+uv run --locked python -m open_deep_research.runtime run TASK_ID
+uv run --locked python -m open_deep_research.runtime status TASK_ID
+uv run --locked python -m open_deep_research.runtime events TASK_ID
+uv run --locked python -m open_deep_research.runtime list
+```
+
+中途结束进程后，在新进程继续：
+
+```bash
+uv run --locked python -m open_deep_research.runtime resume TASK_ID
+```
+
+`--root PATH` 可在子命令前指定其他数据目录。完成后，`status` 中的 `directory` 包含报告 `report.md` 和原始资料。任务状态为 `pending`、`running`、`interrupted`、`failed`、`partial` 或 `completed`。完整用法与故障演示见[验收文档](docs/acceptance.md)。
+
+任务创建时冻结非密钥配置，后续更改 `.env` 不会重置原任务的限制；密钥在每次执行时重新读取。CLI 中显式传入的任务配置文件覆盖 `.env` 的默认设置，Studio 仍沿用环境变量优先。中断恢复采用至少一次外部执行语义，不承诺外部 API 恰好执行一次。
+
+### 可选：启动 Studio 服务
 
 Windows PowerShell 先启用 UTF-8，避免 CLI 的 Unicode 输出触发终端编码错误：
 
@@ -124,12 +163,12 @@ uv run --locked langgraph dev --config langgraph.local.json --allow-blocking --n
 不使用真实模型或搜索密钥的回归测试：
 
 ```bash
-uv run --locked python -m pytest tests/test_openai_compatible.py tests/test_execution.py -q
+uv run --locked python -m pytest tests/test_openai_compatible.py tests/test_execution.py tests/test_runtime.py tests/test_research_tools.py -q
 ```
 
-测试使用本地模拟 HTTP 中转接口和搜索结果，覆盖整个研究图，验证四类模型请求的地址与鉴权、两种结构化输出协议、524 有限重试、401 不重试、压缩或报告失败传播、取消、并发查询预算和失败前的证据保存。
+测试使用本地模拟 HTTP 中转接口和搜索结果，覆盖整个研究图，验证 524/401、超时、取消、并发预算、来源读取与笔记保存。运行器测试会真实强制结束独立 Python 进程，再从同一个 SQLite 检查点恢复嵌套研究，检查简报和搜索没有重做。
 
-已完成的真实连通性检查包括模型普通回复、工具调用、结构化输出，以及 Tavily 搜索和网页正文获取。第一次真实研究基线在压缩阶段遇到中转超时；修复后的单次复跑约 319 秒完成，实际查询数为 4。完整结果与研究质量限制见[基线记录](docs/baseline.md)和 [Issue #2](https://github.com/zihan12ai/open_deep_research/issues/2)。这些验证不代表长任务恢复已经验收。
+已完成的真实连通性检查包括模型普通回复、工具调用、结构化输出，以及 Tavily 搜索和网页正文获取。第一次真实研究基线在压缩阶段遇到中转超时；修复后的单次复跑约 319 秒完成，实际查询数为 4。完整结果与研究质量限制见[基线记录](docs/baseline.md)和 [Issue #2](https://github.com/zihan12ai/open_deep_research/issues/2)。事实正确性和模型审查仍需人工复核。
 
 ## 代码与文档
 
@@ -139,13 +178,17 @@ uv run --locked python -m pytest tests/test_openai_compatible.py tests/test_exec
 | `src/open_deep_research/configuration.py` | 模型、搜索与中转接口配置 |
 | `src/open_deep_research/utils.py` | 搜索、资料摘要、连接配置与工具辅助函数 |
 | `src/open_deep_research/execution.py` | 调用时限、重试、查询预算和原子证据存储 |
+| `src/open_deep_research/runtime.py` | 任务 CLI、SQLite 检查点、进程锁与执行事件 |
+| `src/open_deep_research/research_tools.py` | 实际来源读取和带来源的笔记保存 |
+| `src/open_deep_research/quality.py` | 来源校验、覆盖检查及有界补充研究 |
 | `tests/test_openai_compatible.py` | 中转适配回归测试 |
 | `tests/test_execution.py` | 超时、取消、并发预算与证据保存测试 |
 | `docs/task.md` | 开发题目文字内容 |
-| `docs/design.md` | 设计草案、当前边界及后续验收计划 |
+| `docs/design.md` | 设计说明、技术取舍及未来改进 |
+| `docs/acceptance.md` | 题目映射、运行步骤和可复现故障演示 |
 
 ## 上游与许可
 
-研究流程、主管与研究员架构、搜索集成和报告生成来自 LangChain 的 Open Deep Research。本仓库新增中转接口适配、调用时限与有限重试、证据保存、查询预算、故障测试及题目与设计文档。
+研究流程、主管与研究员架构、搜索集成和报告生成来自 LangChain 的 Open Deep Research。本仓库新增中转适配、持久化任务运行器、执行与预算管理、证据保存、读取与笔记工具、质量反馈、故障测试及设计文档。
 
 项目沿用 [MIT License](LICENSE)，保留上游版权及许可声明。上游原始介绍、评测和部署说明保存在 [README.upstream.md](README.upstream.md)。

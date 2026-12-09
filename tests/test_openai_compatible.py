@@ -27,6 +27,7 @@ def relay():
         },
         "ResearchQuestion": {"research_brief": "Compare coding agent architectures."},
         "Summary": {"summary": "Agents use tools.", "key_excerpts": "Tool calling."},
+        "ReportReview": {"answers_question": True, "evidence_sufficient": True, "gaps": []},
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -143,6 +144,7 @@ def test_all_research_stages_use_relay(relay, monkeypatch, tmp_path, method):
         "search_api": "tavily",
         "max_structured_output_retries": 1,
         "artifacts_dir": str(tmp_path),
+        "max_quality_revisions": 0,
     }}
     result = asyncio.run(deep_researcher.ainvoke(
         {"messages": [{"role": "user", "content": "Compare coding agents."}]}, config,
@@ -153,7 +155,7 @@ def test_all_research_stages_use_relay(relay, monkeypatch, tmp_path, method):
     assert {body["model"] for _, _, body in requests} == {
         "relay-summary", "relay-research", "relay-compress", "relay-report",
     }
-    assert len(requests) == 9
+    assert len(requests) == 10
     assert all(path == "/v1/chat/completions" for path, _, _ in requests)
     assert all(auth == "Bearer local-test-key" for _, auth, _ in requests)
     assert any(body.get("tools") for _, _, body in requests)
@@ -214,6 +216,7 @@ def test_http_failures_do_not_become_successful_reports(
         "search_api": "tavily",
         "max_structured_output_retries": 2,
         "artifacts_dir": str(tmp_path),
+        "max_quality_revisions": 0,
     }}
 
     async def run():

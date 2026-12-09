@@ -17,6 +17,17 @@ class ResearchExecutionError(RuntimeError):
     """An external stage failed within its configured execution limits."""
 
 
+def safe_text(text, config=None):
+    """Redact configured credentials from artifacts and public error summaries."""
+    for key, value in os.environ.items():
+        if value and len(value) > 10 and ("KEY" in key or "TOKEN" in key):
+            text = text.replace(value, "[REDACTED]")
+    for value in (config or {}).get("configurable", {}).get("apiKeys", {}).values():
+        if isinstance(value, str) and len(value) > 10:
+            text = text.replace(value, "[REDACTED]")
+    return text
+
+
 def task_directory(config):
     """Resolve an isolated directory without using external IDs as filesystem paths."""
     settings = Configuration.from_runnable_config(config)
@@ -36,17 +47,19 @@ def persist_artifact(config, kind, identity, payload):
     name = hashlib.sha256(f"{kind}:{identity}".encode()).hexdigest()
     target = directory / f"{kind}-{name}.json"
     content = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
-    # Tool output can repeat request credentials in service error messages.
-    for key, value in os.environ.items():
-        if value and len(value) > 10 and ("KEY" in key or "TOKEN" in key):
-            content = content.replace(value, "[REDACTED]")
-    for value in (config or {}).get("configurable", {}).get("apiKeys", {}).values():
-        if isinstance(value, str) and len(value) > 10:
-            content = content.replace(value, "[REDACTED]")
+    content = safe_text(content, config)
     temporary = directory / f".{name}-{uuid4().hex}.tmp"
     try:
         temporary.write_text(content, encoding="utf-8")
-        os.replace(temporary, target)
+        # Windows denies atomic replace briefly if another worker is reading the file.
+        for attempt in range(10):
+            try:
+                os.replace(temporary, target)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 9:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
     finally:
         temporary.unlink(missing_ok=True)
     return str(target)
@@ -64,6 +77,20 @@ def reserve_search_queries(config, count):
         allowed = min(count, max(0, settings.max_search_queries - used))
         db.execute("UPDATE budget SET used=used+? WHERE id=1", (allowed,))
         return allowed
+
+
+def charge_model_call(config):
+    """Count physical model attempts, including retries, across all researchers."""
+    settings = Configuration.from_runnable_config(config)
+    with sqlite3.connect(task_directory(config) / "budget.sqlite", timeout=10) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS models (id INTEGER PRIMARY KEY CHECK(id=1), used INTEGER NOT NULL)")
+        db.execute("INSERT OR IGNORE INTO models VALUES(1,0)")
+        db.commit()
+        db.execute("BEGIN IMMEDIATE")
+        used = db.execute("SELECT used FROM models WHERE id=1").fetchone()[0]
+        if used >= settings.max_model_calls:
+            raise ResearchExecutionError("Task model call budget exhausted")
+        db.execute("UPDATE models SET used=used+1 WHERE id=1")
 
 
 def retryable(error):
@@ -97,9 +124,14 @@ async def bounded_call(operation, config, stage, *, attempts=None, timeout=None)
             await asyncio.sleep(min(2 ** (attempt - 1), 4))
 
 
-async def invoke_model(model, messages, config, stage):
+async def invoke_model(model, messages, config, stage, **limits):
     """Invoke a model using the common deadline and retry policy."""
-    return await bounded_call(lambda: model.ainvoke(messages), config, stage)
+    async def call():
+        values = (config or {}).get("configurable", {})
+        if values.get("research_execution_id") or values.get("thread_id"):
+            await asyncio.to_thread(charge_model_call, config)
+        return await model.ainvoke(messages)
+    return await bounded_call(call, config, stage, **limits)
 
 
 def compression_evidence(messages, max_chars):

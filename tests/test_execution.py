@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import os
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -170,6 +171,83 @@ def test_tool_deadline_fails_instead_of_returning_error_text(config):
     with pytest.raises(ResearchExecutionError, match="slow_tool.*TimeoutError"):
         asyncio.run(graph.execute_tool_safely(SlowTool(), {}, config))
     assert list(task_directory(config).glob("failure-*.json"))
+
+
+def test_summary_transient_timeout_uses_labeled_excerpt(config, monkeypatch):
+    class SlowModel:
+        async def ainvoke(self, messages):
+            await asyncio.sleep(10)
+
+    config["configurable"]["summary_timeout_seconds"] = 0.02
+    result = asyncio.run(utils.summarize_webpage(SlowModel(), "Original source evidence", config))
+    assert "unverified source excerpt" in result
+    assert "Original source evidence" in result
+    assert list(task_directory(config).glob("failure-*.json"))
+
+
+def test_saved_search_is_reused_after_failed_summary(config, monkeypatch):
+    persist_artifact(config, "search", "cached", {"query": "cached", "results": [{"title": "Docs", "url": "https://example.org", "content": "Evidence"}]})
+    dispatched = []
+
+    async def search(queries, **kwargs):
+        dispatched.extend(queries)
+        return []
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-placeholder")
+    monkeypatch.setattr(utils, "tavily_search_async", search)
+    result = asyncio.run(utils.tavily_search.ainvoke({"queries": ["cached"]}, config))
+    assert not dispatched
+    assert "https://example.org" in result
+    assert reserve_search_queries(config, 4) == 4
+
+
+def test_supervisor_queues_every_topic_with_bounded_concurrency(config, monkeypatch):
+    state = {
+        "research_execution_id": "test-run", "research_brief": "Compare agents", "research_iterations": 1,
+        "supervisor_messages": [AIMessage(content="", tool_calls=[
+            {"name": "ConductResearch", "args": {"research_topic": topic}, "id": topic}
+            for topic in ["Aider", "OpenHands", "third topic"]
+        ])],
+    }
+    config["configurable"]["max_concurrent_research_units"] = 1
+    active = 0
+    highest = 0
+    completed = []
+
+    class Researcher:
+        async def ainvoke(self, state, config):
+            nonlocal active, highest
+            active += 1
+            highest = max(highest, active)
+            await asyncio.sleep(0.01)
+            completed.append(state["research_topic"])
+            active -= 1
+            return {"compressed_research": "Findings", "raw_notes": ["Evidence"]}
+
+    monkeypatch.setattr(graph, "researcher_subgraph", Researcher())
+    result = asyncio.run(graph.supervisor_tools(state, config))
+    assert highest == 1
+    assert completed == ["Aider", "OpenHands", "third topic"]
+    assert len(result.update["supervisor_messages"]) == 3
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file sharing semantics")
+def test_atomic_evidence_replace_retries_short_windows_sharing_conflict(config, monkeypatch):
+    import open_deep_research.execution as execution
+    original = execution.os.replace
+    calls = []
+
+    def sharing_conflict(source, destination):
+        calls.append(1)
+        if len(calls) < 3:
+            raise PermissionError("File temporarily open by reader")
+        original(source, destination)
+
+    monkeypatch.setattr(execution.os, "replace", sharing_conflict)
+    path = persist_artifact(config, "notes", "one", {"evidence": "kept"})
+    assert len(calls) == 3
+    assert json.loads(Path(path).read_text())["evidence"] == "kept"
+    assert not list(task_directory(config).glob("*.tmp"))
 
 
 def test_artifact_identity_is_path_safe_and_redacts_keys(config, monkeypatch):

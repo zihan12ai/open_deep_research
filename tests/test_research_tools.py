@@ -1,0 +1,103 @@
+"""Verify source provenance, reading, notes and repeated tool calls."""
+
+import asyncio
+import importlib
+import json
+
+from open_deep_research.execution import persist_artifact, task_directory
+from open_deep_research.research_tools import read_url, save_note
+
+
+def config_for(tmp_path):
+    return {"configurable": {"research_execution_id": "tools", "artifacts_dir": str(tmp_path)}}
+
+
+def test_read_and_note_tools_require_actual_sources_and_save_results(tmp_path, monkeypatch):
+    module = importlib.import_module("open_deep_research.research_tools")
+    config = config_for(tmp_path)
+    persist_artifact(config, "search", "query", {"results": [{"url": "https://official.example/docs", "title": "Architecture"}]})
+    calls = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def extract(self, urls):
+            calls.extend(urls)
+            return {"results": [{"url": urls[0], "raw_content": "Official architecture details"}]}
+
+    monkeypatch.setattr(module, "AsyncTavilyClient", Client)
+    invalid = asyncio.run(read_url.ainvoke({"url": "https://unknown.example"}, config))
+    assert "Search" in invalid and not calls
+    result = asyncio.run(read_url.ainvoke({"url": "https://official.example/docs"}, config))
+    assert "Official architecture" in result
+    assert len(list(task_directory(config).glob("reading-*.json"))) == 1
+    note = {"note_id": "architecture", "content": "Uses a tool loop", "source_urls": ["https://official.example/docs"]}
+    asyncio.run(save_note.ainvoke(note, config))
+    note["content"] = "Updated finding"
+    asyncio.run(save_note.ainvoke(note, config))
+    notes = list(task_directory(config).glob("note-*.json"))
+    assert len(notes) == 1
+    assert json.loads(notes[0].read_text())["content"] == "Updated finding"
+    note["source_urls"] = ["https://invented.example"]
+    assert "Cannot save" in asyncio.run(save_note.ainvoke(note, config))
+
+
+def test_replayed_completed_tool_call_does_not_repeat_side_effect(tmp_path):
+    graph = importlib.import_module("open_deep_research.deep_researcher")
+    config = config_for(tmp_path)
+    calls = []
+
+    class Tool:
+        name = "save_something"
+
+        async def ainvoke(self, args, config):
+            calls.append(args)
+            return "saved"
+
+    assert asyncio.run(graph.execute_tool_safely(Tool(), {"a": 1}, config, "stable-call")) == "saved"
+    assert asyncio.run(graph.execute_tool_safely(Tool(), {"a": 1}, config, "stable-call")) == "saved"
+    assert len(calls) == 1
+    first = {"configurable": {**config["configurable"], "checkpoint_ns": "researcher-one"}}
+    second = {"configurable": {**config["configurable"], "checkpoint_ns": "researcher-two"}}
+    asyncio.run(graph.execute_tool_safely(Tool(), {"a": 1}, first, "same-provider-id"))
+    asyncio.run(graph.execute_tool_safely(Tool(), {"a": 2}, second, "same-provider-id"))
+    assert len(calls) == 3
+
+
+def test_quality_gate_rejects_invented_urls_even_if_model_approves(tmp_path, monkeypatch):
+    module = importlib.import_module("open_deep_research.quality")
+    config = config_for(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-placeholder")
+    persist_artifact(config, "search", "query", {"results": [{"url": "https://official.example/docs", "title": "Architecture"}]})
+
+    async def review(*args):
+        return module.ReportReview(answers_question=True, evidence_sufficient=True, gaps=[])
+
+    monkeypatch.setattr(module, "invoke_model", review)
+    result = asyncio.run(module.review_report({
+        "research_execution_id": "tools", "final_report": "See https://invented.example and https://official.example/docs",
+    }, config))
+    assert not result.update["quality"]["passed"]
+    assert result.update["quality"]["unsupported_urls"] == ["https://invented.example"]
+
+
+def test_quality_gate_requests_only_bounded_additional_research(tmp_path, monkeypatch):
+    module = importlib.import_module("open_deep_research.quality")
+    from open_deep_research.execution import reserve_search_queries
+    config = config_for(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-placeholder")
+    reserve_search_queries(config, 1)
+
+    async def review(*args):
+        return module.ReportReview(answers_question=False, evidence_sufficient=False, gaps=["Missing official architecture sources"])
+
+    monkeypatch.setattr(module, "invoke_model", review)
+    state = {"research_execution_id": "tools", "final_report": "Incomplete report"}
+    first = asyncio.run(module.review_report(state, config))
+    assert first.goto == "research_supervisor"
+    assert first.update["quality_rounds"] == 1
+    assert "Missing official architecture" in first.update["supervisor_messages"][0].content
+    final = asyncio.run(module.review_report({**state, "quality_rounds": 1}, config))
+    assert final.goto == "__end__"
+    assert not final.update["quality"]["passed"]
