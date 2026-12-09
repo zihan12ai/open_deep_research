@@ -79,6 +79,39 @@ def test_budget_is_shared_atomic_and_retained_across_connections(config):
     assert reserve_search_queries(other, 4) == 4
 
 
+def test_initial_phase_reserves_queries_and_research_units_share_fairly(config):
+    config["configurable"].update({"max_search_queries": 8, "quality_search_reserve": 2, "research_phase": "initial"})
+    first = {"configurable": {**config["configurable"], "research_unit_id": "first", "research_unit_query_limit": 3}}
+    second = {"configurable": {**config["configurable"], "research_unit_id": "second", "research_unit_query_limit": 3}}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        slots = list(pool.map(lambda c: reserve_search_queries(c, 8), [first, second]))
+    assert slots == [3, 3]
+    assert reserve_search_queries(first, 1) == 0
+    assert reserve_search_queries(config, 10) == 0
+    supplementary = {"configurable": {**config["configurable"], "research_phase": "supplementary"}}
+    assert reserve_search_queries(supplementary, 10) == 2
+    assert reserve_search_queries(supplementary, 1) == 0
+
+
+def test_reserve_does_not_eliminate_initial_query_for_small_budgets(config):
+    config["configurable"].update({"max_search_queries": 1, "quality_search_reserve": 20, "research_phase": "initial"})
+    assert reserve_search_queries(config, 4) == 1
+    assert reserve_search_queries(config, 1) == 0
+
+
+def test_no_queries_are_reserved_when_supplementary_research_is_disabled(config):
+    config["configurable"].update({"research_phase": "initial", "max_quality_revisions": 0})
+    assert reserve_search_queries(config, 10) == 4
+
+
+def test_research_unit_keeps_original_query_allocation_on_replay(config):
+    config["configurable"].update({"max_search_queries": 8, "research_phase": "initial", "research_unit_id": "stable-unit", "research_unit_query_limit": 3})
+    assert reserve_search_queries(config, 1) == 1
+    replayed = {"configurable": {**config["configurable"], "research_unit_query_limit": 1}}
+    assert reserve_search_queries(replayed, 4) == 2
+    assert reserve_search_queries(replayed, 1) == 0
+
+
 def test_search_batch_cannot_exceed_task_budget(config, monkeypatch):
     dispatched = []
 

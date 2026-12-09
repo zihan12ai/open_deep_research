@@ -1,5 +1,6 @@
 {
     "max_search_queries": 8,
+    "quality_search_reserve": 2,
     "max_search_results": 3,
     "max_researcher_iterations": 5,
     "max_concurrent_research_units": 2,

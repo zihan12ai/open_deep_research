@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from urllib.parse import urlparse
 
 from langchain_core.runnables import RunnableConfig
@@ -23,6 +24,32 @@ def source_records(config):
                     key = item["url"].rstrip("/")
                     records[key] = {**records.get(key, {}), **item}
     return records
+
+
+def evidence_context(config, max_chars, urls=None):
+    """Share bounded source excerpts with writer/reviewer, preserving their provenance."""
+    records = source_records(config)
+    if urls is not None:
+        wanted = {url.rstrip("/.,;") for url in urls}
+        records = {url: item for url, item in records.items() if url in wanted}
+    ordered = sorted(records.items(), key=lambda pair: ("/issues/" in pair[0] or "/discussions/" in pair[0], pair[0]))
+    if not ordered:
+        return "No retrieved source excerpts available."
+    share = max_chars // len(ordered)
+    documents = []
+    for url, item in ordered:
+        header = f"URL: {url}\nTitle: {item.get('title', '')}\n"
+        excerpt_budget = max(0, share - len(header) - 4)
+        focused = str(item.get("content") or "")
+        raw = str(item.get("raw_content") or "")
+        # Search snippets are query-focused; accompany them with source-body windows.
+        snippets = focused[:excerpt_budget // 2]
+        windows = [raw[index:index + 800] for index in range(0, min(len(raw), 60000), 800)]
+        terms = ("tool", "command", "architect", "plan", "context", "history", "edit", "agent", "sandbox", "repository")
+        windows.sort(key=lambda chunk: -sum(len(re.findall(term, chunk, re.IGNORECASE)) for term in terms))
+        body = "\n".join(windows)[:max(0, excerpt_budget - len(snippets) - 1)]
+        documents.append(header + snippets + "\n" + body)
+    return "\n\n".join(documents)[:max_chars]
 
 
 @tool

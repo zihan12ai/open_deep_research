@@ -73,7 +73,7 @@ async def tavily_search(
     selected = set(pending[:allowed])
     queries = [query for query in queries if query in saved or query in selected]
     if not queries:
-        return "Search query budget exhausted. Use the evidence already collected; do not issue more searches."
+        return "Search query budget exhausted for this research unit or phase. Use read_url on existing sources and synthesize evidence; do not issue more searches."
     truncated = allowed < len(pending)
     max_results = min(max_results, configurable.max_search_results)
     # Step 1: Execute search queries asynchronously

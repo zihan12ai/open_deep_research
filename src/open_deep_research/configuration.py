@@ -132,6 +132,7 @@ class Configuration(BaseModel):
     quality_min_sources: int = Field(default=3, ge=1, le=30)
     max_quality_revisions: int = Field(default=1, ge=0, le=2)
     summary_timeout_seconds: float = Field(default=20, gt=0, le=120)
+    quality_search_reserve: int = Field(default=2, ge=0, le=20, description="Queries reserved for quality-driven supplementary research; at least one query remains for initial research")
     openai_base_url: Optional[str] = Field(
         default=None,
         description="Base URL for OpenAI-compatible models, including the /v1 path when required. Applies only to models prefixed with openai:.",

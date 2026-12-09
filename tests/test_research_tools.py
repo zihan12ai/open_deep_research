@@ -5,7 +5,7 @@ import importlib
 import json
 
 from open_deep_research.execution import persist_artifact, task_directory
-from open_deep_research.research_tools import read_url, save_note
+from open_deep_research.research_tools import evidence_context, read_url, save_note
 
 
 def config_for(tmp_path):
@@ -97,7 +97,46 @@ def test_quality_gate_requests_only_bounded_additional_research(tmp_path, monkey
     first = asyncio.run(module.review_report(state, config))
     assert first.goto == "research_supervisor"
     assert first.update["quality_rounds"] == 1
+    assert first.update["research_phase"] == "supplementary"
     assert "Missing official architecture" in first.update["supervisor_messages"][0].content
     final = asyncio.run(module.review_report({**state, "quality_rounds": 1}, config))
     assert final.goto == "__end__"
     assert not final.update["quality"]["passed"]
+
+
+def test_writer_and_reviewer_receive_bounded_original_source_excerpts(tmp_path):
+    config = config_for(tmp_path)
+    persist_artifact(config, "search", "query", {"results": [
+        {"url": "https://aider.example/docs", "title": "Commands", "content": "The /run and /test commands execute tools.", "raw_content": "irrelevant navigation " * 150 + " Tool execution edits and tests repository files."},
+        {"url": "https://openhands.example/docs", "title": "Agent loop", "content": "Agent executes tools in a sandbox.", "raw_content": "Agent event history and context management."},
+    ]})
+    all_sources = evidence_context(config, 1600)
+    assert len(all_sources) <= 1600
+    assert "https://aider.example/docs" in all_sources
+    assert "https://openhands.example/docs" in all_sources
+    assert "/run and /test" in all_sources
+    cited_only = evidence_context(config, 1600, {"https://aider.example/docs/"})
+    assert "/run and /test" in cited_only
+    assert "https://openhands.example/docs" not in cited_only
+
+
+def test_report_writer_uses_retrieved_details_missing_from_compression(tmp_path, monkeypatch):
+    graph = importlib.import_module("open_deep_research.deep_researcher")
+    from langchain_core.messages import AIMessage
+    config = config_for(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-placeholder")
+    persist_artifact(config, "search", "query", {"results": [{
+        "url": "https://official.example/commands", "title": "Commands", "content": "Use /test to run tests.",
+    }]})
+    captured = []
+
+    async def write(model, messages, config, stage):
+        captured.extend(messages)
+        return AIMessage(content="# Report\nUse /test. https://official.example/commands")
+
+    monkeypatch.setattr(graph, "invoke_model", write)
+    asyncio.run(graph.final_report_generation({
+        "research_execution_id": "tools", "notes": ["General architecture summary"], "messages": [],
+    }, config))
+    assert "Use /test to run tests" in captured[0].content
+    assert "https://official.example/commands" in captured[0].content

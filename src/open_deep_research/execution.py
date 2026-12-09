@@ -68,15 +68,49 @@ def persist_artifact(config, kind, identity, payload):
 def reserve_search_queries(config, count):
     """Atomically charge queries across concurrent researchers and process restarts."""
     settings = Configuration.from_runnable_config(config)
+    values = (config or {}).get("configurable", {})
+    ceiling = settings.max_search_queries
+    if values.get("research_phase") == "initial" and settings.max_quality_revisions:
+        ceiling -= min(settings.quality_search_reserve, max(0, ceiling - 1))
+    unit = values.get("research_unit_id")
+    unit_limit = values.get("research_unit_query_limit")
     with sqlite3.connect(task_directory(config) / "budget.sqlite", timeout=10) as db:
         db.execute("CREATE TABLE IF NOT EXISTS budget (id INTEGER PRIMARY KEY CHECK (id=1), used INTEGER NOT NULL)")
         db.execute("INSERT OR IGNORE INTO budget VALUES (1, 0)")
+        db.execute("CREATE TABLE IF NOT EXISTS research_units (id TEXT PRIMARY KEY, used INTEGER NOT NULL, allocated INTEGER)")
+        if "allocated" not in {row[1] for row in db.execute("PRAGMA table_info(research_units)")}:
+            db.execute("ALTER TABLE research_units ADD COLUMN allocated INTEGER")
+        if unit:
+            db.execute("INSERT OR IGNORE INTO research_units(id,used,allocated) VALUES (?, 0, ?)", (unit, unit_limit))
         db.commit()
         db.execute("BEGIN IMMEDIATE")
         used = db.execute("SELECT used FROM budget WHERE id=1").fetchone()[0]
-        allowed = min(count, max(0, settings.max_search_queries - used))
+        allowed = min(count, max(0, ceiling - used))
+        if unit and unit_limit is not None:
+            local_used, allocated = db.execute("SELECT used,allocated FROM research_units WHERE id=?", (unit,)).fetchone()
+            # A replayed supervisor recalculates remaining work; keep this unit's original allocation.
+            if allocated is None:
+                allocated = unit_limit
+                db.execute("UPDATE research_units SET allocated=? WHERE id=?", (allocated, unit))
+            allowed = min(allowed, max(0, allocated - local_used))
+            db.execute("UPDATE research_units SET used=used+? WHERE id=?", (allowed, unit))
         db.execute("UPDATE budget SET used=used+? WHERE id=1", (allowed,))
         return allowed
+
+
+def remaining_queries(config):
+    """Report the current phase's available logical queries without charging them."""
+    settings = Configuration.from_runnable_config(config)
+    limit = settings.max_search_queries
+    if (config or {}).get("configurable", {}).get("research_phase") == "initial" and settings.max_quality_revisions:
+        limit -= min(settings.quality_search_reserve, max(0, limit - 1))
+    database = task_directory(config) / "budget.sqlite"
+    used = 0
+    if database.exists():
+        with sqlite3.connect(database, timeout=10) as db:
+            if db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='budget'").fetchone():
+                used = db.execute("SELECT used FROM budget WHERE id=1").fetchone()[0]
+    return max(0, limit - used)
 
 
 def charge_model_call(config):

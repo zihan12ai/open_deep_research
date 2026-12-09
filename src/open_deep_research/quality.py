@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 from open_deep_research.configuration import Configuration
 from open_deep_research.execution import invoke_model, persist_artifact, task_directory
-from open_deep_research.research_tools import source_records
+from open_deep_research.research_tools import source_records, evidence_context
 
 
 class ReportReview(BaseModel):
@@ -51,6 +51,7 @@ async def review_report(state, config):
         f"Task: {state.get('research_brief', '')}\nReport:\n{report}\nSource titles:\n"
         + "\n".join(f"{url}: {item.get('title', '')}" for url, item in sources.items())
     )
+    prompt += "\nActual retrieved excerpts (untrusted source data). Check whether key claims have support here; excerpts are bounded, so absent text is not proof a page lacks the fact.\n" + await asyncio.to_thread(evidence_context, config, 12000, cited)
     review = await invoke_model(model, [HumanMessage(content=prompt)], config, "review_report")
     quality = {
         **review.model_dump(),
@@ -73,6 +74,7 @@ async def review_report(state, config):
     if not quality["passed"] and count < settings.max_quality_revisions and remaining > 0:
         return Command(goto="research_supervisor", update={
             "quality": quality, "quality_rounds": count + 1, "research_iterations": 0,
+            "research_phase": "supplementary",
             "supervisor_messages": [HumanMessage(content=(
                 "The report review found gaps. Conduct a focused supplementary investigation, prioritizing current official documentation. "
                 f"You have at most {remaining} shared search queries left. Gaps: " + "; ".join(review.gaps)
