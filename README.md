@@ -11,6 +11,8 @@
 - [设计说明与技术取舍](docs/design.md)
 - [笔试要求映射与验收步骤](docs/acceptance.md)
 - [真实研究报告与结果说明](examples/reports/README.md)
+- [研究质量改进与验证边界](docs/quality.md)
+- [研究质量改进与验证边界](docs/quality.md)
 - [上游原始 README](README.upstream.md)
 
 题目要求实现一个可运行的最小版本：自主研究，调用搜索、资料读取和中间成果保存能力，考虑长任务故障与中断，支持执行过程分析，并划分岗位能力与公共基础能力。题目允许使用现有框架及 AI 编程工具，建议开发时间为 1–2 天。
