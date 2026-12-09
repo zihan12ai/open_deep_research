@@ -82,13 +82,15 @@ async def tavily_search(
     max_char_to_include = configurable.max_content_length
     
     # Initialize summarization model with retry logic
-    model_api_key = get_api_key_for_model(configurable.summarization_model, config)
     summarization_model = init_chat_model(
         model=configurable.summarization_model,
         max_tokens=configurable.summarization_model_max_tokens,
-        api_key=model_api_key,
+        **get_model_connection_config(configurable.summarization_model, config),
         tags=["langsmith:nostream"]
-    ).with_structured_output(Summary).with_retry(
+    ).with_structured_output(
+        Summary,
+        **get_structured_output_kwargs(configurable.summarization_model, config),
+    ).with_retry(
         stop_after_attempt=configurable.max_structured_output_retries
     )
     
@@ -888,6 +890,25 @@ def get_config_value(value):
         return value
     else:
         return value.value
+
+def get_model_connection_config(model_name: str, config: RunnableConfig) -> dict[str, Any]:
+    """Resolve credentials and the endpoint for a model without redirecting other providers."""
+    connection = {"api_key": get_api_key_for_model(model_name, config)}
+    if model_name.startswith("openai:"):
+        configurable = Configuration.from_runnable_config(config)
+        base_url = (configurable.openai_base_url or "").strip().rstrip("/")
+        if base_url:
+            connection["base_url"] = base_url
+    return connection
+
+
+def get_structured_output_kwargs(model_name: str, config: RunnableConfig) -> dict[str, str]:
+    """Select a structured output protocol only for OpenAI-compatible models."""
+    if model_name.startswith("openai:"):
+        configurable = Configuration.from_runnable_config(config)
+        return {"method": configurable.openai_structured_output_method}
+    return {}
+
 
 def get_api_key_for_model(model_name: str, config: RunnableConfig):
     """Get API key for a specific model from environment or config."""
