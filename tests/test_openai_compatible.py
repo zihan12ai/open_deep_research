@@ -13,7 +13,12 @@ from open_deep_research.deep_researcher import deep_researcher
 
 @pytest.fixture
 def relay():
-    requests = []
+    class Requests(list):
+        failure_model = None
+        failure_status = 524
+        failures_remaining = 0
+
+    requests = Requests()
     structured_results = {
         "ClarifyWithUser": {
             "need_clarification": False,
@@ -31,6 +36,15 @@ def relay():
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append((self.path, self.headers.get("Authorization"), body))
+            if body["model"] == requests.failure_model and requests.failures_remaining:
+                requests.failures_remaining -= 1
+                data = json.dumps({"error": {"message": "Injected upstream failure", "type": "server_error"}}).encode()
+                self.send_response(requests.failure_status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             tools = {tool["function"]["name"] for tool in body.get("tools", [])}
             native_schema = body.get("response_format", {}).get("json_schema", {}).get("name")
             message = {"role": "assistant", "content": "Research findings with source https://example.org/docs"}
@@ -96,7 +110,7 @@ def relay():
 
 
 @pytest.mark.parametrize("method", ["function_calling", "json_schema"])
-def test_all_research_stages_use_relay(relay, monkeypatch, method):
+def test_all_research_stages_use_relay(relay, monkeypatch, tmp_path, method):
     base_url, requests = relay
     monkeypatch.setenv("OPENAI_API_KEY", "local-test-key")
     monkeypatch.setenv("GET_API_KEYS_FROM_CONFIG", "false")
@@ -128,6 +142,7 @@ def test_all_research_stages_use_relay(relay, monkeypatch, method):
         "allow_clarification": True,
         "search_api": "tavily",
         "max_structured_output_retries": 1,
+        "artifacts_dir": str(tmp_path),
     }}
     result = asyncio.run(deep_researcher.ainvoke(
         {"messages": [{"role": "user", "content": "Compare coding agents."}]}, config,
@@ -152,11 +167,67 @@ def test_environment_endpoint_and_provider_isolation(monkeypatch):
     monkeypatch.setenv("OPENAI_BASE_URL", " https://relay.example/v1/ ")
     monkeypatch.setenv("OPENAI_STRUCTURED_OUTPUT_METHOD", "function_calling")
     assert utils.get_model_connection_config("openai:custom-alias", {}) == {
-        "api_key": "relay-test-key", "base_url": "https://relay.example/v1",
+        "api_key": "relay-test-key", "base_url": "https://relay.example/v1", "timeout": 60, "max_retries": 0,
     }
     assert utils.get_model_connection_config("anthropic:claude-sonnet-4-20250514", {}) == {
-        "api_key": "anthropic-test-key",
+        "api_key": "anthropic-test-key", "timeout": 60, "max_retries": 0,
     }
     assert utils.get_structured_output_kwargs("anthropic:claude-sonnet-4-20250514", {}) == {}
     monkeypatch.delenv("OPENAI_BASE_URL")
     assert "base_url" not in utils.get_model_connection_config("openai:gpt-4.1", {})
+
+
+@pytest.mark.parametrize("status,failures,model_id,expect_success,attempts", [
+    (524, 1, "relay-compress", True, 2),
+    (524, 10, "relay-compress", False, 2),
+    (401, 10, "relay-compress", False, 1),
+    (524, 10, "relay-report", False, 2),
+])
+def test_http_failures_do_not_become_successful_reports(
+    relay, monkeypatch, tmp_path, status, failures, model_id, expect_success, attempts,
+):
+    from open_deep_research.execution import ResearchExecutionError
+
+    base_url, requests = relay
+    requests.failure_model = model_id
+    requests.failure_status = status
+    requests.failures_remaining = failures
+    monkeypatch.setenv("OPENAI_API_KEY", "local-test-key")
+    monkeypatch.setenv("GET_API_KEYS_FROM_CONFIG", "false")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("LANGSMITH_TRACING", "false")
+
+    async def search(queries, **kwargs):
+        return [{"query": queries[0], "results": [{
+            "title": "Documentation", "url": "https://example.org/docs", "content": "Evidence",
+        }]}]
+
+    monkeypatch.setattr(utils, "tavily_search_async", search)
+    config = {"configurable": {
+        "openai_base_url": base_url,
+        "openai_structured_output_method": "function_calling",
+        "summarization_model": "openai:relay-summary",
+        "research_model": "openai:relay-research",
+        "compression_model": "openai:relay-compress",
+        "final_report_model": "openai:relay-report",
+        "allow_clarification": False,
+        "search_api": "tavily",
+        "max_structured_output_retries": 2,
+        "artifacts_dir": str(tmp_path),
+    }}
+
+    async def run():
+        return await deep_researcher.ainvoke({"messages": [{"role": "user", "content": "Compare coding agents."}]}, config)
+
+    if expect_success:
+        assert asyncio.run(run())["final_report"].startswith("# Coding agents")
+    else:
+        with pytest.raises(ResearchExecutionError, match=f"HTTP {status}"):
+            asyncio.run(run())
+        assert not list(tmp_path.glob("*/report-*.json"))
+        if model_id == "relay-compress":
+            assert not any(body["model"] == "relay-report" for _, _, body in requests)
+    assert sum(body["model"] == model_id for _, _, body in requests) == attempts
+    assert list(tmp_path.glob("*/notes-*.json"))
+    assert list(tmp_path.glob("*/tool-*.json"))
+    assert list(tmp_path.glob("*/failure-*.json"))

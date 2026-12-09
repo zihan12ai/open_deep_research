@@ -40,14 +40,14 @@ class Configuration(BaseModel):
     
     # General Configuration
     max_structured_output_retries: int = Field(
-        default=3,
+        default=2, ge=1, le=5,
         metadata={
             "x_oap_ui_config": {
                 "type": "number",
-                "default": 3,
+                "default": 2,
                 "min": 1,
-                "max": 10,
-                "description": "Maximum number of retries for structured output calls from models"
+                "max": 5,
+                "description": "Total application attempts per model or search call, including the first; SDK retries are disabled"
             }
         }
     )
@@ -118,6 +118,12 @@ class Configuration(BaseModel):
         }
     )
     # Model Configuration
+    model_call_timeout_seconds: float = Field(default=60, gt=0, le=600, description="Wall time limit for each model attempt")
+    tool_call_timeout_seconds: float = Field(default=90, gt=0, le=600, description="Total time for one tool including nested model/search calls and retries")
+    compression_input_max_chars: int = Field(default=16000, ge=1000, le=200000, description="Character budget for compression evidence, excluding fixed instructions")
+    max_search_queries: int = Field(default=4, ge=0, le=100, description="Shared logical Tavily query slots per research execution; transport retries reuse a slot")
+    max_search_results: int = Field(default=3, ge=1, le=10, description="Maximum Tavily results per query")
+    artifacts_dir: str = Field(default=".research_tasks", description="Local task evidence and query budget storage")
     openai_base_url: Optional[str] = Field(
         default=None,
         description="Base URL for OpenAI-compatible models, including the /v1 path when required. Applies only to models prefixed with openai:.",
