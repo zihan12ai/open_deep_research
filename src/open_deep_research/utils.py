@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import json
 import warnings
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Dict, List, Literal, Optional
@@ -30,7 +31,7 @@ from mcp import McpError
 from tavily import AsyncTavilyClient
 
 from open_deep_research.configuration import Configuration, SearchAPI
-from open_deep_research.execution import bounded_call, invoke_model, persist_artifact, reserve_search_queries
+from open_deep_research.execution import bounded_call, invoke_model, persist_artifact, reserve_search_queries, task_directory
 from open_deep_research.prompts import summarize_webpage_prompt
 from open_deep_research.state import ResearchComplete, Summary
 
@@ -61,20 +62,30 @@ async def tavily_search(
     """
     # Enforce the shared task budget before any external search is dispatched.
     configurable = Configuration.from_runnable_config(config)
-    allowed = await asyncio.to_thread(reserve_search_queries, config, len(queries))
-    if not allowed:
+    saved = {}
+    for path in task_directory(config).glob("search-*.json"):
+        item = json.loads(await asyncio.to_thread(path.read_text, encoding="utf-8"))
+        if item.get("query"):
+            saved[item["query"]] = item
+    queries = list(dict.fromkeys(queries))
+    pending = [query for query in queries if query not in saved]
+    allowed = await asyncio.to_thread(reserve_search_queries, config, len(pending))
+    selected = set(pending[:allowed])
+    queries = [query for query in queries if query in saved or query in selected]
+    if not queries:
         return "Search query budget exhausted. Use the evidence already collected; do not issue more searches."
-    truncated = allowed < len(queries)
-    queries = queries[:allowed]
+    truncated = allowed < len(pending)
     max_results = min(max_results, configurable.max_search_results)
     # Step 1: Execute search queries asynchronously
-    search_results = await tavily_search_async(
-        queries,
+    search_results = [saved[query] for query in queries if query in saved]
+    fresh_results = await tavily_search_async(
+        [query for query in queries if query not in saved],
         max_results=max_results,
         topic=topic,
         include_raw_content=True,
         config=config
     )
+    search_results.extend(fresh_results)
     
     # Step 2: Deduplicate results by URL to avoid processing the same content multiple times
     unique_results = {}
@@ -168,6 +179,8 @@ async def tavily_search_async(
     Returns:
         List of search result dictionaries from Tavily API
     """
+    if not search_queries:
+        return []
     # Initialize the Tavily client with API key from config
     tavily_client = AsyncTavilyClient(api_key=get_tavily_api_key(config))
     
@@ -192,7 +205,13 @@ async def tavily_search_async(
 async def summarize_webpage(model: BaseChatModel, webpage_content: str, config: RunnableConfig = None) -> str:
     """Summarize saved evidence using the common deadline and failure policy."""
     prompt = summarize_webpage_prompt.format(webpage_content=webpage_content, date=get_today_str())
-    summary = await invoke_model(model, [HumanMessage(content=prompt)], config, "summarize_webpage")
+    from open_deep_research.execution import ResearchExecutionError, retryable
+    try:
+        summary = await invoke_model(model, [HumanMessage(content=prompt)], config, "summarize_webpage", attempts=1, timeout=Configuration.from_runnable_config(config).summary_timeout_seconds)
+    except ResearchExecutionError as error:
+        if error.__cause__ is not None and retryable(error.__cause__):
+            return "[Summary unavailable after a transient failure; unverified source excerpt follows.]\n" + webpage_content[:2000]
+        raise
     return (
         f"<summary>\n{summary.summary}\n</summary>\n\n"
         f"<key_excerpts>\n{summary.key_excerpts}\n</key_excerpts>"
@@ -562,7 +581,8 @@ async def get_all_tools(config: RunnableConfig):
         List of all configured and available tools for research operations
     """
     # Start with core research tools
-    tools = [tool(ResearchComplete), think_tool]
+    from open_deep_research.research_tools import read_url, save_note
+    tools = [tool(ResearchComplete), think_tool, read_url, save_note]
     
     # Add configured search tools
     configurable = Configuration.from_runnable_config(config)

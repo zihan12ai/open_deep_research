@@ -1,0 +1,18 @@
+{
+    "max_search_queries": 8,
+    "max_search_results": 3,
+    "max_researcher_iterations": 5,
+    "max_concurrent_research_units": 2,
+    "max_react_tool_calls": 8,
+    "model_call_timeout_seconds": 90,
+    "tool_call_timeout_seconds": 180,
+    "max_structured_output_retries": 2,
+    "max_model_calls": 65,
+    "task_timeout_seconds": 1200,
+    "compression_input_max_chars": 18000,
+    "max_content_length": 16000,
+    "research_model_max_tokens": 3000,
+    "summarization_model_max_tokens": 1000,
+    "compression_model_max_tokens": 2400,
+    "final_report_model_max_tokens": 4000
+}

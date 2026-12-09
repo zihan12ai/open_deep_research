@@ -1,0 +1,18 @@
+name: Research employee checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  offline-acceptance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --python 3.11 --locked
+      - name: Run model mocks and real process recovery checks
+        run: uv run --locked python -m pytest tests/test_openai_compatible.py tests/test_execution.py tests/test_runtime.py tests/test_research_tools.py -q
