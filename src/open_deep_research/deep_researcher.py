@@ -2,6 +2,7 @@
 
 import asyncio
 from typing import Literal
+from uuid import uuid4
 
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import (
@@ -9,7 +10,6 @@ from langchain_core.messages import (
     HumanMessage,
     SystemMessage,
     ToolMessage,
-    filter_messages,
     get_buffer_string,
 )
 from langchain_core.runnables import RunnableConfig
@@ -18,6 +18,12 @@ from langgraph.types import Command
 
 from open_deep_research.configuration import (
     Configuration,
+)
+from open_deep_research.execution import (
+    ResearchExecutionError,
+    compression_evidence,
+    invoke_model,
+    persist_artifact,
 )
 from open_deep_research.prompts import (
     clarify_with_user_instructions,
@@ -43,19 +49,16 @@ from open_deep_research.utils import (
     anthropic_websearch_called,
     get_all_tools,
     get_model_connection_config,
-    get_model_token_limit,
     get_notes_from_tool_calls,
     get_structured_output_kwargs,
     get_today_str,
-    is_token_limit_exceeded,
     openai_websearch_called,
-    remove_up_to_last_ai_message,
     think_tool,
 )
 
 # Initialize a configurable model that we will use throughout the agent
 configurable_model = init_chat_model(
-    configurable_fields=("model", "max_tokens", "api_key", "base_url"),
+    configurable_fields=("model", "max_tokens", "api_key", "base_url", "timeout", "max_retries"),
 )
 
 async def clarify_with_user(state: AgentState, config: RunnableConfig) -> Command[Literal["write_research_brief", "__end__"]]:
@@ -93,7 +96,6 @@ async def clarify_with_user(state: AgentState, config: RunnableConfig) -> Comman
             ClarifyWithUser,
             **get_structured_output_kwargs(configurable.research_model, config),
         )
-        .with_retry(stop_after_attempt=configurable.max_structured_output_retries)
         .with_config(model_config)
     )
     
@@ -102,7 +104,7 @@ async def clarify_with_user(state: AgentState, config: RunnableConfig) -> Comman
         messages=get_buffer_string(messages), 
         date=get_today_str()
     )
-    response = await clarification_model.ainvoke([HumanMessage(content=prompt_content)])
+    response = await invoke_model(clarification_model, [HumanMessage(content=prompt_content)], config, "clarify_with_user")
     
     # Step 4: Route based on clarification analysis
     if response.need_clarification:
@@ -149,7 +151,6 @@ async def write_research_brief(state: AgentState, config: RunnableConfig) -> Com
             ResearchQuestion,
             **get_structured_output_kwargs(configurable.research_model, config),
         )
-        .with_retry(stop_after_attempt=configurable.max_structured_output_retries)
         .with_config(research_model_config)
     )
     
@@ -158,7 +159,10 @@ async def write_research_brief(state: AgentState, config: RunnableConfig) -> Com
         messages=get_buffer_string(state.get("messages", [])),
         date=get_today_str()
     )
-    response = await research_model.ainvoke([HumanMessage(content=prompt_content)])
+    response = await invoke_model(research_model, [HumanMessage(content=prompt_content)], config, "write_research_brief")
+    execution_id = uuid4().hex
+    execution_config = {**config, "configurable": {**config.get("configurable", {}), "research_execution_id": execution_id}}
+    await asyncio.to_thread(persist_artifact, execution_config, "brief", "brief", {"research_brief": response.research_brief})
     
     # Step 3: Initialize supervisor with research brief and instructions
     supervisor_system_prompt = lead_researcher_prompt.format(
@@ -170,6 +174,7 @@ async def write_research_brief(state: AgentState, config: RunnableConfig) -> Com
     return Command(
         goto="research_supervisor", 
         update={
+            "research_execution_id": execution_id,
             "research_brief": response.research_brief,
             "supervisor_messages": {
                 "type": "override",
@@ -198,6 +203,7 @@ async def supervisor(state: SupervisorState, config: RunnableConfig) -> Command[
     """
     # Step 1: Configure the supervisor model with available tools
     configurable = Configuration.from_runnable_config(config)
+    config = {**config, "configurable": {**config.get("configurable", {}), "research_execution_id": state["research_execution_id"]}}
     research_model_config = {
         "model": configurable.research_model,
         "max_tokens": configurable.research_model_max_tokens,
@@ -212,13 +218,12 @@ async def supervisor(state: SupervisorState, config: RunnableConfig) -> Command[
     research_model = (
         configurable_model
         .bind_tools(lead_researcher_tools)
-        .with_retry(stop_after_attempt=configurable.max_structured_output_retries)
         .with_config(research_model_config)
     )
     
     # Step 2: Generate supervisor response based on current context
     supervisor_messages = state.get("supervisor_messages", [])
-    response = await research_model.ainvoke(supervisor_messages)
+    response = await invoke_model(research_model, supervisor_messages, config, "supervisor")
     
     # Step 3: Update state and proceed to tool execution
     return Command(
@@ -248,6 +253,7 @@ async def supervisor_tools(state: SupervisorState, config: RunnableConfig) -> Co
     configurable = Configuration.from_runnable_config(config)
     supervisor_messages = state.get("supervisor_messages", [])
     research_iterations = state.get("research_iterations", 0)
+    config = {**config, "configurable": {**config.get("configurable", {}), "research_execution_id": state["research_execution_id"]}}
     most_recent_message = supervisor_messages[-1]
     
     # Define exit criteria for research phase
@@ -293,61 +299,54 @@ async def supervisor_tools(state: SupervisorState, config: RunnableConfig) -> Co
     ]
     
     if conduct_research_calls:
-        try:
-            # Limit concurrent research units to prevent resource exhaustion
-            allowed_conduct_research_calls = conduct_research_calls[:configurable.max_concurrent_research_units]
-            overflow_conduct_research_calls = conduct_research_calls[configurable.max_concurrent_research_units:]
-            
-            # Execute research tasks in parallel
-            research_tasks = [
-                researcher_subgraph.ainvoke({
-                    "researcher_messages": [
-                        HumanMessage(content=tool_call["args"]["research_topic"])
-                    ],
-                    "research_topic": tool_call["args"]["research_topic"]
-                }, config) 
-                for tool_call in allowed_conduct_research_calls
-            ]
-            
-            tool_results = await asyncio.gather(*research_tasks)
-            
-            # Create tool messages with research results
-            for observation, tool_call in zip(tool_results, allowed_conduct_research_calls):
-                all_tool_messages.append(ToolMessage(
-                    content=observation.get("compressed_research", "Error synthesizing research report: Maximum retries exceeded"),
-                    name=tool_call["name"],
-                    tool_call_id=tool_call["id"]
-                ))
-            
-            # Handle overflow research calls with error messages
-            for overflow_call in overflow_conduct_research_calls:
-                all_tool_messages.append(ToolMessage(
-                    content=f"Error: Did not run this research as you have already exceeded the maximum number of concurrent research units. Please try again with {configurable.max_concurrent_research_units} or fewer research units.",
-                    name="ConductResearch",
-                    tool_call_id=overflow_call["id"]
-                ))
-            
-            # Aggregate raw notes from all research results
-            raw_notes_concat = "\n".join([
-                "\n".join(observation.get("raw_notes", [])) 
-                for observation in tool_results
-            ])
-            
-            if raw_notes_concat:
-                update_payload["raw_notes"] = [raw_notes_concat]
-                
-        except Exception as e:
-            # Handle research execution errors
-            if is_token_limit_exceeded(e, configurable.research_model) or True:
-                # Token limit exceeded or other error - end research phase
-                return Command(
-                    goto=END,
-                    update={
-                        "notes": get_notes_from_tool_calls(supervisor_messages),
-                        "research_brief": state.get("research_brief", "")
-                    }
-                )
-    
+        # Limit concurrent research units to prevent resource exhaustion
+        allowed_conduct_research_calls = conduct_research_calls[:configurable.max_concurrent_research_units]
+        overflow_conduct_research_calls = conduct_research_calls[configurable.max_concurrent_research_units:]
+
+        # Execute research tasks in parallel
+        research_tasks = [
+            researcher_subgraph.ainvoke({
+                "researcher_messages": [
+                    HumanMessage(content=tool_call["args"]["research_topic"])
+                ],
+                "research_topic": tool_call["args"]["research_topic"]
+            }, config)
+            for tool_call in allowed_conduct_research_calls
+        ]
+
+        tool_results = await asyncio.gather(*research_tasks, return_exceptions=True)
+        for result in tool_results:
+            if isinstance(result, BaseException):
+                raise result
+
+        # Create tool messages with research results
+        for observation, tool_call in zip(tool_results, allowed_conduct_research_calls):
+            if not observation.get("compressed_research"):
+                raise ResearchExecutionError("A research subtask returned no findings")
+            all_tool_messages.append(ToolMessage(
+                content=observation["compressed_research"],
+                name=tool_call["name"],
+                tool_call_id=tool_call["id"]
+            ))
+
+        # Handle overflow research calls with error messages
+        for overflow_call in overflow_conduct_research_calls:
+            all_tool_messages.append(ToolMessage(
+                content=f"Error: Did not run this research as you have already exceeded the maximum number of concurrent research units. Please try again with {configurable.max_concurrent_research_units} or fewer research units.",
+                name="ConductResearch",
+                tool_call_id=overflow_call["id"]
+            ))
+
+        # Aggregate raw notes from all research results
+        raw_notes_concat = "\n".join([
+            "\n".join(observation.get("raw_notes", []))
+            for observation in tool_results
+        ])
+
+        if raw_notes_concat:
+            update_payload["raw_notes"] = [raw_notes_concat]
+
+
     # Step 3: Return command with all tool results
     update_payload["supervisor_messages"] = all_tool_messages
     return Command(
@@ -408,18 +407,21 @@ async def researcher(state: ResearcherState, config: RunnableConfig) -> Command[
         mcp_prompt=configurable.mcp_prompt or "", 
         date=get_today_str()
     )
+    researcher_prompt += (
+        f"\nThe entire research execution has at most {configurable.max_search_queries} Tavily queries, shared across all researchers. "
+        "When the tool reports the budget is exhausted, synthesize the saved evidence and state any remaining limitations."
+    )
     
     # Configure model with tools, retry logic, and settings
     research_model = (
         configurable_model
         .bind_tools(tools)
-        .with_retry(stop_after_attempt=configurable.max_structured_output_retries)
         .with_config(research_model_config)
     )
     
     # Step 3: Generate researcher response with system context
     messages = [SystemMessage(content=researcher_prompt)] + researcher_messages
-    response = await research_model.ainvoke(messages)
+    response = await invoke_model(research_model, messages, config, "researcher")
     
     # Step 4: Update state and proceed to tool execution
     return Command(
@@ -432,11 +434,17 @@ async def researcher(state: ResearcherState, config: RunnableConfig) -> Command[
 
 # Tool Execution Helper Function
 async def execute_tool_safely(tool, args, config):
-    """Safely execute a tool with error handling."""
+    """Bound tool execution; operational failures must fail the research run."""
+    settings = Configuration.from_runnable_config(config)
     try:
-        return await tool.ainvoke(args, config)
-    except Exception as e:
-        return f"Error executing tool: {str(e)}"
+        result = await asyncio.wait_for(tool.ainvoke(args, config), timeout=settings.tool_call_timeout_seconds)
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        await asyncio.to_thread(persist_artifact, config, "failure", uuid4().hex, {"stage": "tool", "tool": tool.name, "error_type": type(error).__name__})
+        raise ResearchExecutionError(f"Tool {tool.name} failed: {type(error).__name__}") from error
+    await asyncio.to_thread(persist_artifact, config, "tool", uuid4().hex, {"tool": tool.name, "args": args, "result": result})
+    return result
 
 
 async def researcher_tools(state: ResearcherState, config: RunnableConfig) -> Command[Literal["researcher", "compress_research"]]:
@@ -483,7 +491,10 @@ async def researcher_tools(state: ResearcherState, config: RunnableConfig) -> Co
         execute_tool_safely(tools_by_name[tool_call["name"]], tool_call["args"], config) 
         for tool_call in tool_calls
     ]
-    observations = await asyncio.gather(*tool_execution_tasks)
+    observations = await asyncio.gather(*tool_execution_tasks, return_exceptions=True)
+    for observation in observations:
+        if isinstance(observation, BaseException):
+            raise observation
     
     # Create tool messages from execution results
     tool_outputs = [
@@ -516,80 +527,26 @@ async def researcher_tools(state: ResearcherState, config: RunnableConfig) -> Co
     )
 
 async def compress_research(state: ResearcherState, config: RunnableConfig):
-    """Compress and synthesize research findings into a concise, structured summary.
-    
-    This function takes all the research findings, tool outputs, and AI messages from
-    a researcher's work and distills them into a clean, comprehensive summary while
-    preserving all important information and findings.
-    
-    Args:
-        state: Current researcher state with accumulated research messages
-        config: Runtime configuration with compression model settings
-        
-    Returns:
-        Dictionary containing compressed research summary and raw notes
-    """
-    # Step 1: Configure the compression model
-    configurable = Configuration.from_runnable_config(config)
-    synthesizer_model = configurable_model.with_config({
-        "model": configurable.compression_model,
-        "max_tokens": configurable.compression_model_max_tokens,
-        **get_model_connection_config(configurable.compression_model, config),
-        "tags": ["langsmith:nostream"]
+    """Compress bounded evidence; retain the full transcript before model execution."""
+    settings = Configuration.from_runnable_config(config)
+    messages = state.get("researcher_messages", [])
+    raw_notes = "\n".join(str(m.content) for m in messages if m.type in {"tool", "ai"})
+    await asyncio.to_thread(persist_artifact, config, "notes", uuid4().hex, {"raw_notes": raw_notes})
+    evidence = compression_evidence(messages, settings.compression_input_max_chars)
+    model = configurable_model.with_config({
+        "model": settings.compression_model,
+        "max_tokens": settings.compression_model_max_tokens,
+        **get_model_connection_config(settings.compression_model, config),
+        "tags": ["langsmith:nostream"],
     })
-    
-    # Step 2: Prepare messages for compression
-    researcher_messages = state.get("researcher_messages", [])
-    
-    # Add instruction to switch from research mode to compression mode
-    researcher_messages.append(HumanMessage(content=compress_research_simple_human_message))
-    
-    # Step 3: Attempt compression with retry logic for token limit issues
-    synthesis_attempts = 0
-    max_attempts = 3
-    
-    while synthesis_attempts < max_attempts:
-        try:
-            # Create system prompt focused on compression task
-            compression_prompt = compress_research_system_prompt.format(date=get_today_str())
-            messages = [SystemMessage(content=compression_prompt)] + researcher_messages
-            
-            # Execute compression
-            response = await synthesizer_model.ainvoke(messages)
-            
-            # Extract raw notes from all tool and AI messages
-            raw_notes_content = "\n".join([
-                str(message.content) 
-                for message in filter_messages(researcher_messages, include_types=["tool", "ai"])
-            ])
-            
-            # Return successful compression result
-            return {
-                "compressed_research": str(response.content),
-                "raw_notes": [raw_notes_content]
-            }
-            
-        except Exception as e:
-            synthesis_attempts += 1
-            
-            # Handle token limit exceeded by removing older messages
-            if is_token_limit_exceeded(e, configurable.research_model):
-                researcher_messages = remove_up_to_last_ai_message(researcher_messages)
-                continue
-            
-            # For other errors, continue retrying
-            continue
-    
-    # Step 4: Return error result if all attempts failed
-    raw_notes_content = "\n".join([
-        str(message.content) 
-        for message in filter_messages(researcher_messages, include_types=["tool", "ai"])
-    ])
-    
-    return {
-        "compressed_research": "Error synthesizing research report: Maximum retries exceeded",
-        "raw_notes": [raw_notes_content]
-    }
+    response = await invoke_model(model, [
+        SystemMessage(content=compress_research_system_prompt.format(date=get_today_str())),
+        HumanMessage(content=evidence),
+        HumanMessage(content=compress_research_simple_human_message),
+    ], config, "compress_research")
+    if not response.content:
+        raise ResearchExecutionError("Compression returned empty content")
+    return {"compressed_research": str(response.content), "raw_notes": [raw_notes]}
 
 # Researcher Subgraph Construction
 # Creates individual researcher workflow for conducting focused research on specific topics
@@ -612,96 +569,29 @@ researcher_builder.add_edge("compress_research", END)      # Exit point after co
 researcher_subgraph = researcher_builder.compile()
 
 async def final_report_generation(state: AgentState, config: RunnableConfig):
-    """Generate the final comprehensive research report with retry logic for token limits.
-    
-    This function takes all collected research findings and synthesizes them into a 
-    well-structured, comprehensive final report using the configured report generation model.
-    
-    Args:
-        state: Agent state containing research findings and context
-        config: Runtime configuration with model settings and API keys
-        
-    Returns:
-        Dictionary containing the final report and cleared state
-    """
-    # Step 1: Extract research findings and prepare state cleanup
-    notes = state.get("notes", [])
-    cleared_state = {"notes": {"type": "override", "value": []}}
-    findings = "\n".join(notes)
-    
-    # Step 2: Configure the final report generation model
-    configurable = Configuration.from_runnable_config(config)
-    writer_model_config = {
-        "model": configurable.final_report_model,
-        "max_tokens": configurable.final_report_model_max_tokens,
-        **get_model_connection_config(configurable.final_report_model, config),
-        "tags": ["langsmith:nostream"]
-    }
-    
-    # Step 3: Attempt report generation with token limit retry logic
-    max_retries = 3
-    current_retry = 0
-    findings_token_limit = None
-    
-    while current_retry <= max_retries:
-        try:
-            # Create comprehensive prompt with all research context
-            final_report_prompt = final_report_generation_prompt.format(
-                research_brief=state.get("research_brief", ""),
-                messages=get_buffer_string(state.get("messages", [])),
-                findings=findings,
-                date=get_today_str()
-            )
-            
-            # Generate the final report
-            final_report = await configurable_model.with_config(writer_model_config).ainvoke([
-                HumanMessage(content=final_report_prompt)
-            ])
-            
-            # Return successful report generation
-            return {
-                "final_report": final_report.content, 
-                "messages": [final_report],
-                **cleared_state
-            }
-            
-        except Exception as e:
-            # Handle token limit exceeded errors with progressive truncation
-            if is_token_limit_exceeded(e, configurable.final_report_model):
-                current_retry += 1
-                
-                if current_retry == 1:
-                    # First retry: determine initial truncation limit
-                    model_token_limit = get_model_token_limit(configurable.final_report_model)
-                    if not model_token_limit:
-                        return {
-                            "final_report": f"Error generating final report: Token limit exceeded, however, we could not determine the model's maximum context length. Please update the model map in deep_researcher/utils.py with this information. {e}",
-                            "messages": [AIMessage(content="Report generation failed due to token limits")],
-                            **cleared_state
-                        }
-                    # Use 4x token limit as character approximation for truncation
-                    findings_token_limit = model_token_limit * 4
-                else:
-                    # Subsequent retries: reduce by 10% each time
-                    findings_token_limit = int(findings_token_limit * 0.9)
-                
-                # Truncate findings and retry
-                findings = findings[:findings_token_limit]
-                continue
-            else:
-                # Non-token-limit error: return error immediately
-                return {
-                    "final_report": f"Error generating final report: {e}",
-                    "messages": [AIMessage(content="Report generation failed due to an error")],
-                    **cleared_state
-                }
-    
-    # Step 4: Return failure result if all retries exhausted
-    return {
-        "final_report": "Error generating final report: Maximum retries exceeded",
-        "messages": [AIMessage(content="Report generation failed after maximum retries")],
-        **cleared_state
-    }
+    """Write and persist a report, propagating failures to the graph runtime."""
+    settings = Configuration.from_runnable_config(config)
+    config = {**config, "configurable": {**config.get("configurable", {}), "research_execution_id": state["research_execution_id"]}}
+    notes = "\n".join(state.get("notes", []))
+    if not notes.strip():
+        raise ResearchExecutionError("Cannot generate a report without research findings")
+    prompt = final_report_generation_prompt.format(
+        research_brief=state.get("research_brief", ""),
+        messages=get_buffer_string(state.get("messages", [])),
+        findings=notes,
+        date=get_today_str(),
+    )
+    model = configurable_model.with_config({
+        "model": settings.final_report_model,
+        "max_tokens": settings.final_report_model_max_tokens,
+        **get_model_connection_config(settings.final_report_model, config),
+        "tags": ["langsmith:nostream"],
+    })
+    report = await invoke_model(model, [HumanMessage(content=prompt)], config, "final_report_generation")
+    if not report.content:
+        raise ResearchExecutionError("Report generation returned empty content")
+    await asyncio.to_thread(persist_artifact, config, "report", "final", {"report": report.content})
+    return {"final_report": report.content, "messages": [report]}
 
 # Main Deep Researcher Graph Construction
 # Creates the complete deep research workflow from user input to final report

@@ -30,6 +30,7 @@ from mcp import McpError
 from tavily import AsyncTavilyClient
 
 from open_deep_research.configuration import Configuration, SearchAPI
+from open_deep_research.execution import bounded_call, invoke_model, persist_artifact, reserve_search_queries
 from open_deep_research.prompts import summarize_webpage_prompt
 from open_deep_research.state import ResearchComplete, Summary
 
@@ -58,6 +59,14 @@ async def tavily_search(
     Returns:
         Formatted string containing summarized search results
     """
+    # Enforce the shared task budget before any external search is dispatched.
+    configurable = Configuration.from_runnable_config(config)
+    allowed = await asyncio.to_thread(reserve_search_queries, config, len(queries))
+    if not allowed:
+        return "Search query budget exhausted. Use the evidence already collected; do not issue more searches."
+    truncated = allowed < len(queries)
+    queries = queries[:allowed]
+    max_results = min(max_results, configurable.max_search_results)
     # Step 1: Execute search queries asynchronously
     search_results = await tavily_search_async(
         queries,
@@ -90,8 +99,6 @@ async def tavily_search(
     ).with_structured_output(
         Summary,
         **get_structured_output_kwargs(configurable.summarization_model, config),
-    ).with_retry(
-        stop_after_attempt=configurable.max_structured_output_retries
     )
     
     # Step 4: Create summarization tasks (skip empty content)
@@ -103,13 +110,16 @@ async def tavily_search(
         noop() if not result.get("raw_content") 
         else summarize_webpage(
             summarization_model, 
-            result['raw_content'][:max_char_to_include]
+            result['raw_content'][:max_char_to_include], config,
         )
         for result in unique_results.values()
     ]
     
     # Step 5: Execute all summarization tasks in parallel
-    summaries = await asyncio.gather(*summarization_tasks)
+    summaries = await asyncio.gather(*summarization_tasks, return_exceptions=True)
+    for summary in summaries:
+        if isinstance(summary, BaseException):
+            raise summary
     
     # Step 6: Combine results with their summaries
     summarized_results = {
@@ -129,6 +139,8 @@ async def tavily_search(
         return "No valid search results found. Please try different search queries or use a different search API."
     
     formatted_output = "Search results: \n\n"
+    if truncated:
+        formatted_output += "Query budget limited this batch. Use existing evidence after this search.\n\n"
     for i, (url, result) in enumerate(summarized_results.items()):
         formatted_output += f"\n\n--- SOURCE {i+1}: {result['title']} ---\n"
         formatted_output += f"URL: {url}\n\n"
@@ -160,59 +172,31 @@ async def tavily_search_async(
     tavily_client = AsyncTavilyClient(api_key=get_tavily_api_key(config))
     
     # Create search tasks for parallel execution
-    search_tasks = [
-        tavily_client.search(
-            query,
-            max_results=max_results,
-            include_raw_content=include_raw_content,
-            topic=topic
+    async def search_and_save(query):
+        result = await bounded_call(
+            lambda: tavily_client.search(query, max_results=max_results, include_raw_content=include_raw_content, topic=topic),
+            config, "search", timeout=Configuration.from_runnable_config(config).tool_call_timeout_seconds,
         )
-        for query in search_queries
-    ]
+        await asyncio.to_thread(persist_artifact, config, "search", query, result)
+        return result
+
+    search_tasks = [search_and_save(query) for query in search_queries]
     
     # Execute all search queries in parallel and return results
-    search_results = await asyncio.gather(*search_tasks)
+    search_results = await asyncio.gather(*search_tasks, return_exceptions=True)
+    for result in search_results:
+        if isinstance(result, BaseException):
+            raise result
     return search_results
 
-async def summarize_webpage(model: BaseChatModel, webpage_content: str) -> str:
-    """Summarize webpage content using AI model with timeout protection.
-    
-    Args:
-        model: The chat model configured for summarization
-        webpage_content: Raw webpage content to be summarized
-        
-    Returns:
-        Formatted summary with key excerpts, or original content if summarization fails
-    """
-    try:
-        # Create prompt with current date context
-        prompt_content = summarize_webpage_prompt.format(
-            webpage_content=webpage_content, 
-            date=get_today_str()
-        )
-        
-        # Execute summarization with timeout to prevent hanging
-        summary = await asyncio.wait_for(
-            model.ainvoke([HumanMessage(content=prompt_content)]),
-            timeout=60.0  # 60 second timeout for summarization
-        )
-        
-        # Format the summary with structured sections
-        formatted_summary = (
-            f"<summary>\n{summary.summary}\n</summary>\n\n"
-            f"<key_excerpts>\n{summary.key_excerpts}\n</key_excerpts>"
-        )
-        
-        return formatted_summary
-        
-    except asyncio.TimeoutError:
-        # Timeout during summarization - return original content
-        logging.warning("Summarization timed out after 60 seconds, returning original content")
-        return webpage_content
-    except Exception as e:
-        # Other errors during summarization - log and return original content
-        logging.warning(f"Summarization failed with error: {str(e)}, returning original content")
-        return webpage_content
+async def summarize_webpage(model: BaseChatModel, webpage_content: str, config: RunnableConfig = None) -> str:
+    """Summarize saved evidence using the common deadline and failure policy."""
+    prompt = summarize_webpage_prompt.format(webpage_content=webpage_content, date=get_today_str())
+    summary = await invoke_model(model, [HumanMessage(content=prompt)], config, "summarize_webpage")
+    return (
+        f"<summary>\n{summary.summary}\n</summary>\n\n"
+        f"<key_excerpts>\n{summary.key_excerpts}\n</key_excerpts>"
+    )
 
 ##########################
 # Reflection Tool Utils
@@ -893,7 +877,8 @@ def get_config_value(value):
 
 def get_model_connection_config(model_name: str, config: RunnableConfig) -> dict[str, Any]:
     """Resolve credentials and the endpoint for a model without redirecting other providers."""
-    connection = {"api_key": get_api_key_for_model(model_name, config)}
+    settings = Configuration.from_runnable_config(config)
+    connection = {"api_key": get_api_key_for_model(model_name, config), "max_retries": 0, "timeout": settings.model_call_timeout_seconds}
     if model_name.startswith("openai:"):
         configurable = Configuration.from_runnable_config(config)
         base_url = (configurable.openai_base_url or "").strip().rstrip("/")

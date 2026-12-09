@@ -1,0 +1,123 @@
+"""Bound external calls and retain evidence independently of graph checkpoints."""
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import time
+from pathlib import Path
+from uuid import uuid4
+
+from open_deep_research.configuration import Configuration
+
+
+class ResearchExecutionError(RuntimeError):
+    """An external stage failed within its configured execution limits."""
+
+
+def task_directory(config):
+    """Resolve an isolated directory without using external IDs as filesystem paths."""
+    settings = Configuration.from_runnable_config(config)
+    values = (config or {}).get("configurable", {})
+    task_id = values.get("research_execution_id") or values.get("thread_id")
+    if not task_id:
+        raise ResearchExecutionError("A research execution ID is required to persist evidence and enforce search budgets")
+    key = hashlib.sha256(str(task_id).encode()).hexdigest()[:32]
+    directory = Path(settings.artifacts_dir).resolve() / key
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def persist_artifact(config, kind, identity, payload):
+    """Atomically replace a deterministic artifact; never persist configuration keys."""
+    directory = task_directory(config)
+    name = hashlib.sha256(f"{kind}:{identity}".encode()).hexdigest()
+    target = directory / f"{kind}-{name}.json"
+    content = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+    # Tool output can repeat request credentials in service error messages.
+    for key, value in os.environ.items():
+        if value and len(value) > 10 and ("KEY" in key or "TOKEN" in key):
+            content = content.replace(value, "[REDACTED]")
+    for value in (config or {}).get("configurable", {}).get("apiKeys", {}).values():
+        if isinstance(value, str) and len(value) > 10:
+            content = content.replace(value, "[REDACTED]")
+    temporary = directory / f".{name}-{uuid4().hex}.tmp"
+    try:
+        temporary.write_text(content, encoding="utf-8")
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return str(target)
+
+
+def reserve_search_queries(config, count):
+    """Atomically charge queries across concurrent researchers and process restarts."""
+    settings = Configuration.from_runnable_config(config)
+    with sqlite3.connect(task_directory(config) / "budget.sqlite", timeout=10) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS budget (id INTEGER PRIMARY KEY CHECK (id=1), used INTEGER NOT NULL)")
+        db.execute("INSERT OR IGNORE INTO budget VALUES (1, 0)")
+        db.commit()
+        db.execute("BEGIN IMMEDIATE")
+        used = db.execute("SELECT used FROM budget WHERE id=1").fetchone()[0]
+        allowed = min(count, max(0, settings.max_search_queries - used))
+        db.execute("UPDATE budget SET used=used+? WHERE id=1", (allowed,))
+        return allowed
+
+
+def retryable(error):
+    """Retry transient service failures, but never authentication or schema errors."""
+    status = getattr(error, "status_code", None)
+    return isinstance(error, (TimeoutError, ConnectionError)) or status in {408, 429, 500, 502, 503, 504, 524} or type(error).__name__ in {"APIConnectionError", "APITimeoutError", "ConnectError", "ReadTimeout"}
+
+
+async def bounded_call(operation, config, stage, *, attempts=None, timeout=None):
+    """Apply one retry policy with a wall deadline to every attempt."""
+    settings = Configuration.from_runnable_config(config)
+    # Standalone model checks may not run inside a graph or have a thread ID.
+    values = (config or {}).get("configurable", {})
+    if not (values.get("research_execution_id") or values.get("thread_id")):
+        config = {**(config or {}), "configurable": {**values, "research_execution_id": uuid4().hex}}
+    limit = attempts or settings.max_structured_output_retries
+    deadline = timeout or settings.model_call_timeout_seconds
+    for attempt in range(1, limit + 1):
+        started = time.monotonic()
+        try:
+            return await asyncio.wait_for(operation(), timeout=deadline)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            status = getattr(error, "status_code", None)
+            details = {"stage": stage, "attempt": attempt, "error_type": type(error).__name__, "http_status": status, "elapsed_seconds": round(time.monotonic() - started, 3)}
+            await asyncio.to_thread(persist_artifact, config, "failure", f"{stage}-{time.time_ns()}", details)
+            if attempt == limit or not retryable(error):
+                suffix = f" (HTTP {status})" if status else ""
+                raise ResearchExecutionError(f"{stage} failed after {attempt} attempt(s): {type(error).__name__}{suffix}") from error
+            await asyncio.sleep(min(2 ** (attempt - 1), 4))
+
+
+async def invoke_model(model, messages, config, stage):
+    """Invoke a model using the common deadline and retry policy."""
+    return await bounded_call(lambda: model.ainvoke(messages), config, stage)
+
+
+def compression_evidence(messages, max_chars):
+    """Bound compression input while retaining source URLs separately from excerpts."""
+    # Tool evidence is sufficient for compression; omit repeated instructions and plans.
+    documents = []
+    for message in messages:
+        if getattr(message, "type", None) == "tool" and message.content and getattr(message, "name", None) not in {"think_tool", "ResearchComplete"}:
+            # Divide multi-source search responses so one early source cannot monopolize excerpts.
+            documents.extend(part for part in re.split(r"(?=--- SOURCE \d+:)", str(message.content)) if part.strip())
+    if not documents:
+        documents = [str(m.content) for m in messages if getattr(m, "type", None) == "ai" and m.content]
+    text = "\n\n".join(documents)
+    urls = list(dict.fromkeys(re.findall(r"https?://[^\s<>\]\)]+", text)))
+    references = "\n".join(urls)
+    # Keep at least half the budget for excerpts even if the source list is huge.
+    references = references[:max_chars // 2]
+    available = max(0, max_chars - len(references) - 24)
+    share = available // max(1, len(documents))
+    excerpts = "\n\n".join(document[:max(0, share - 2)] for document in documents)
+    return ("Sources:\n" + references + "\n\nEvidence:\n" + excerpts)[:max_chars]
