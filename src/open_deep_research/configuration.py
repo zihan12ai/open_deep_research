@@ -2,7 +2,7 @@
 
 import os
 from enum import Enum
-from typing import Any, List, Optional
+from typing import Any, List, Literal, Optional
 
 from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel, Field
@@ -118,6 +118,14 @@ class Configuration(BaseModel):
         }
     )
     # Model Configuration
+    openai_base_url: Optional[str] = Field(
+        default=None,
+        description="Base URL for OpenAI-compatible models, including the /v1 path when required. Applies only to models prefixed with openai:.",
+    )
+    openai_structured_output_method: Literal["json_schema", "function_calling"] = Field(
+        default="json_schema",
+        description="Use function_calling for OpenAI-compatible endpoints that do not support native JSON schema output.",
+    )
     summarization_model: str = Field(
         default="openai:gpt-4.1-mini",
         metadata={
