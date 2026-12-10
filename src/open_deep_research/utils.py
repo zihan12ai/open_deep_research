@@ -1,6 +1,7 @@
 """Utility functions and helpers for the Deep Research agent."""
 
 import asyncio
+import hashlib
 import logging
 import os
 import json
@@ -63,17 +64,21 @@ async def tavily_search(
     # Enforce the shared task budget before any external search is dispatched.
     configurable = Configuration.from_runnable_config(config)
     saved = {}
-    for path in task_directory(config).glob("search-*.json"):
-        item = json.loads(await asyncio.to_thread(path.read_text, encoding="utf-8"))
-        if item.get("query"):
-            saved[item["query"]] = item
     queries = list(dict.fromkeys(queries))
+    for query in queries:
+        name = hashlib.sha256(f"search:{query}".encode()).hexdigest()
+        path = task_directory(config) / f"search-{name}.json"
+        if path.exists():
+            item = json.loads(await asyncio.to_thread(path.read_text, encoding="utf-8"))
+            # The provider may strip site: operators from its response query.
+            # The artifact identity retains the exact request, including in old tasks.
+            saved[query] = {**item, "query": query}
     pending = [query for query in queries if query not in saved]
     allowed = await asyncio.to_thread(reserve_search_queries, config, len(pending))
     selected = set(pending[:allowed])
     queries = [query for query in queries if query in saved or query in selected]
     if not queries:
-        return "Search query budget exhausted. Use the evidence already collected; do not issue more searches."
+        return "Search query budget exhausted for this research unit or phase. Use read_url on existing sources and synthesize evidence; do not issue more searches."
     truncated = allowed < len(pending)
     max_results = min(max_results, configurable.max_search_results)
     # Step 1: Execute search queries asynchronously
@@ -190,6 +195,7 @@ async def tavily_search_async(
             lambda: tavily_client.search(query, max_results=max_results, include_raw_content=include_raw_content, topic=topic),
             config, "search", timeout=Configuration.from_runnable_config(config).tool_call_timeout_seconds,
         )
+        result = {**result, "provider_query": result.get("query"), "query": query}
         await asyncio.to_thread(persist_artifact, config, "search", query, result)
         return result
 

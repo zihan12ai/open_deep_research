@@ -79,6 +79,119 @@ def test_budget_is_shared_atomic_and_retained_across_connections(config):
     assert reserve_search_queries(other, 4) == 4
 
 
+def test_initial_phase_reserves_queries_and_research_units_share_fairly(config):
+    config["configurable"].update({"max_search_queries": 8, "quality_search_reserve": 2, "research_phase": "initial"})
+    first = {"configurable": {**config["configurable"], "research_unit_id": "first", "research_unit_query_limit": 3}}
+    second = {"configurable": {**config["configurable"], "research_unit_id": "second", "research_unit_query_limit": 3}}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        slots = list(pool.map(lambda c: reserve_search_queries(c, 8), [first, second]))
+    assert slots == [3, 3]
+    assert reserve_search_queries(first, 1) == 0
+    assert reserve_search_queries(config, 10) == 0
+    supplementary = {"configurable": {**config["configurable"], "research_phase": "supplementary"}}
+    assert reserve_search_queries(supplementary, 10) == 2
+    assert reserve_search_queries(supplementary, 1) == 0
+
+
+def test_reserve_does_not_eliminate_initial_query_for_small_budgets(config):
+    config["configurable"].update({"max_search_queries": 1, "quality_search_reserve": 20, "research_phase": "initial"})
+    assert reserve_search_queries(config, 4) == 1
+    assert reserve_search_queries(config, 1) == 0
+
+
+def test_no_queries_are_reserved_when_supplementary_research_is_disabled(config):
+    config["configurable"].update({"research_phase": "initial", "max_quality_revisions": 0})
+    assert reserve_search_queries(config, 10) == 4
+
+
+def test_retry_delay_honors_header_and_provider_body(monkeypatch):
+    from types import SimpleNamespace
+    from open_deep_research.execution import retry_delay
+    error = SimpleNamespace(response=SimpleNamespace(headers={"retry-after": "60"}), body={"retry_after": 4})
+    assert retry_delay(error, 1, 120) == 60
+    assert retry_delay(error, 1, 30) == 30
+    error.response = None
+    assert retry_delay(error, 1, 120) == 4
+    error.body = {}
+    assert retry_delay(error, 2, 120) == 2
+    monkeypatch.setattr("open_deep_research.execution.time.time", lambda: 0)
+    error.response = SimpleNamespace(headers={"retry-after": "Thu, 01 Jan 1970 00:01:00 GMT"})
+    assert retry_delay(error, 1, 120) == 60
+
+
+def test_retry_backoff_is_recorded_and_can_be_cancelled(config, monkeypatch):
+    from types import SimpleNamespace
+    import open_deep_research.execution as execution
+
+    class Unavailable(Exception):
+        status_code = 502
+        response = SimpleNamespace(headers={"retry-after": "60"})
+
+    async def fail():
+        raise Unavailable()
+
+    delays = []
+
+    async def pause(delay):
+        delays.append(delay)
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(execution.asyncio, "sleep", pause)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(execution.bounded_call(fail, config, "supervisor"))
+    assert delays == [60]
+    records = list(task_directory(config).glob("retry-*.json"))
+    assert json.loads(records[0].read_text())["delay_seconds"] == 60
+
+
+def test_research_unit_keeps_original_query_allocation_on_replay(config):
+    config["configurable"].update({"max_search_queries": 8, "research_phase": "initial", "research_unit_id": "stable-unit", "research_unit_query_limit": 3})
+    assert reserve_search_queries(config, 1) == 1
+    replayed = {"configurable": {**config["configurable"], "research_unit_query_limit": 1}}
+    assert reserve_search_queries(replayed, 4) == 2
+    assert reserve_search_queries(replayed, 1) == 0
+
+
+def test_large_supervisor_history_is_bounded_without_breaking_tool_messages():
+    from langchain_core.messages import HumanMessage, SystemMessage
+    from open_deep_research.execution import bounded_history
+    messages = [
+        SystemMessage(content="Research manager instructions"),
+        AIMessage(content="", tool_calls=[{"id": "one", "name": "ConductResearch", "args": {"research_topic": "Aider"}}]),
+        ToolMessage(content="Evidence start " + "a" * 80000 + " Evidence end", tool_call_id="one", name="ConductResearch"),
+        HumanMessage(content="Find current official evidence for the missing tool mechanism."),
+    ]
+    bounded = bounded_history(messages, 4000)
+    assert sum(len(m.content) + len(json.dumps(getattr(m, "tool_calls", []))) for m in bounded) <= 4000
+    assert bounded[2].tool_call_id == bounded[1].tool_calls[0]["id"]
+    assert bounded[0].content == messages[0].content
+    assert bounded[-1].content == messages[-1].content
+    assert "Evidence start" in bounded[2].content and "Evidence end" in bounded[2].content
+    assert len(messages[2].content) > 80000
+
+
+def test_quality_handoff_closes_completion_call_before_new_user_message():
+    from langchain_core.messages import HumanMessage
+    from open_deep_research.execution import close_pending_tool_calls
+    original = [
+        AIMessage(content="", tool_calls=[{"name": "ResearchComplete", "args": {}, "id": "done"}]),
+        HumanMessage(content="Investigate the missing tool evidence."),
+    ]
+    fixed = close_pending_tool_calls(original)
+    assert fixed[1].type == "tool" and fixed[1].tool_call_id == "done"
+    assert fixed[2] == original[1]
+    assert len(original) == 2
+    assert close_pending_tool_calls(fixed) == fixed
+
+
+def test_missing_research_call_is_not_repaired_with_invented_findings():
+    from open_deep_research.execution import close_pending_tool_calls
+    fixed = close_pending_tool_calls([AIMessage(content="", tool_calls=[
+        {"name": "ConductResearch", "args": {"research_topic": "Aider"}, "id": "not-run"},
+    ])])
+    assert "not executed" in fixed[-1].content
+
+
 def test_search_batch_cannot_exceed_task_budget(config, monkeypatch):
     dispatched = []
 
@@ -199,6 +312,33 @@ def test_saved_search_is_reused_after_failed_summary(config, monkeypatch):
     assert not dispatched
     assert "https://example.org" in result
     assert reserve_search_queries(config, 4) == 4
+
+
+def test_provider_query_rewriting_does_not_repeat_paid_search_on_replay(config, monkeypatch):
+    requested = "site:official.example tool commands"
+    calls = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def search(self, query, **kwargs):
+            calls.append(query)
+            return {"query": "tool commands", "results": [{"title": "Commands", "url": "https://official.example/docs", "content": "Details"}]}
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-placeholder")
+    monkeypatch.setattr(utils, "AsyncTavilyClient", Client)
+    first = asyncio.run(utils.tavily_search.ainvoke({"queries": [requested]}, config))
+    # Emulate an older artifact whose response query was saved without the request.
+    path = next(task_directory(config).glob("search-*.json"))
+    document = json.loads(path.read_text())
+    assert document["query"] == requested and document["provider_query"] == "tool commands"
+    document["query"] = document["provider_query"]
+    path.write_text(json.dumps(document))
+    replay = asyncio.run(utils.tavily_search.ainvoke({"queries": [requested]}, config))
+    assert first == replay
+    assert calls == [requested]
+    assert reserve_search_queries(config, 4) == 3
 
 
 def test_supervisor_queues_every_topic_with_bounded_concurrency(config, monkeypatch):

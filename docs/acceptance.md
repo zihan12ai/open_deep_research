@@ -47,7 +47,7 @@ uv run python -m open_deep_research.runtime resume TASK_ID
 ## 可复现自动化演示（不消耗真实 API 额度）
 
 ```bash
-uv run python -m pytest tests/test_openai_compatible.py tests/test_execution.py tests/test_runtime.py tests/test_research_tools.py -q
+uv run python -m pytest tests/test_openai_compatible.py tests/test_execution.py tests/test_runtime.py tests/test_research_tools.py tests/test_streaming.py -q
 ```
 
 关键场景：
@@ -56,6 +56,7 @@ uv run python -m pytest tests/test_openai_compatible.py tests/test_execution.py 
 - `test_failure_or_inadequate_quality_is_not_completed`：压缩失败标为失败，修复后原任务可恢复；证据不足标为部分完成。
 - `test_http_failures_do_not_become_successful_reports`：实际本地 HTTP 524/401 故障注入，验证重试边界与失败传播。
 - 其余测试检查工具时限、任务累计时限、并发/跨进程预算、读取来源校验、笔记幂等和工具返回复用、模型用量上限及引用校验。
+- 流式测试检查长响应持续输出时不中断、无数据停顿和总时限、断流/截断不发布、草稿保存、完整结果复用和取消；HTTP 测试严格验证工具调用配对。细节见[长请求验证](long-requests.md)。
 
 自动化演示中的模型和搜索是可控替身，进程结束与 SQLite 恢复是真实的。真实模型/搜索的单次运行记录另列在基线文档；不将替身测试描述为真实供应商 SLA 或事实正确性证明。
 
@@ -66,6 +67,10 @@ uv run python -m pytest tests/test_openai_compatible.py tests/test_execution.py 
 该任务此前还经历过网页摘要超时和失败恢复：原文资料保留，恢复后复用已保存查询。实际调用失败、强制中断、原进程退出和后续报告生成都已发生；未将部分完成报告描述为充分完成研究。并发主题丢弃问题另已修正为有界排队，并加入回归测试。
 
 修复排队后的双研究员任务累计活动耗时约 491 秒，生成了覆盖两个产品的[真实报告样例](../examples/reports/aider-openhands.md)。运行经历 Windows 并发文件共享错误后恢复；搜索证据包含两个产品的官方文档。原运行状态为 `partial`，主要不足是 Aider 工具架构证据和比较粒度不均衡。Tavily Extract 另使用实际检索到的 OpenHands 官方页面验证了正文读取和带来源笔记保存。
+
+长请求修复后的独立任务约 1226 秒走完初轮研究、初稿、质量反馈、两次预留查询补查、重写和最终审查；实际 8 次查询、15 次读取、4 份笔记、79 次模型尝试。五次压缩和两次报告流均正常结束，多次超过普通 90 秒调用时限。最终状态仍为 `partial`，报告已保存，Aider 工具机制证据仍有缺口。[完整记录](long-requests.md)包含运行结果与边界；不能仅据执行成功宣称研究质量验收通过。
+
+提交前修复笔记正文传递及搜索查询匹配后，再以独立任务复跑相同研究目标，约 **385.953 秒**，实际 6 次查询、5 次读取、2 份笔记、41 次模型尝试，最终 **completed**，六个引用均有实际来源，覆盖和证据审查通过。[最终报告](../examples/reports/aider-openhands-final.md)与[验证摘要](../examples/reports/aider-openhands-final.validation.json)保留原文及实际用量；旧任务状态未改动。提交版本的离线回归为 **58 项通过**。
 
 ## 实际限制
 

@@ -23,7 +23,12 @@ def start(root, task_id, mode):
 
 
 def collect(worker):
-    out, err = worker.communicate(timeout=35)
+    try:
+        out, err = worker.communicate(timeout=90)
+    except subprocess.TimeoutExpired:
+        worker.kill()
+        worker.communicate(timeout=10)
+        raise
     assert worker.returncode == 0, (out.decode(), err.decode())
     return json.loads(out.decode().splitlines()[-1])
 

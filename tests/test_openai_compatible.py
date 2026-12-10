@@ -17,6 +17,7 @@ def relay():
         failure_model = None
         failure_status = 524
         failures_remaining = 0
+        review_failures = 0
 
     requests = Requests()
     structured_results = {
@@ -37,6 +38,17 @@ def relay():
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append((self.path, self.headers.get("Authorization"), body))
+            pending = set()
+            for message in body.get("messages", []):
+                if (pending and message["role"] != "tool") or (message["role"] == "tool" and message.get("tool_call_id") not in pending):
+                    self.send_error(400, "Tool calls require matching responses before the next message")
+                    return
+                if message["role"] == "tool":
+                    pending.remove(message["tool_call_id"])
+                pending.update(call["id"] for call in message.get("tool_calls", []))
+            if pending:
+                self.send_error(400, "Unanswered tool calls")
+                return
             if body["model"] == requests.failure_model and requests.failures_remaining:
                 requests.failures_remaining -= 1
                 data = json.dumps({"error": {"message": "Injected upstream failure", "type": "server_error"}}).encode()
@@ -51,11 +63,15 @@ def relay():
             message = {"role": "assistant", "content": "Research findings with source https://example.org/docs"}
             call_name = None
             args = None
+            values = dict(structured_results)
+            if (native_schema == "ReportReview" or "ReportReview" in tools) and requests.review_failures:
+                requests.review_failures -= 1
+                values["ReportReview"] = {"answers_question": False, "evidence_sufficient": False, "gaps": ["Investigate missing evidence"]}
             if native_schema:
-                message["content"] = json.dumps(structured_results[native_schema])
+                message["content"] = json.dumps(values[native_schema])
             elif tools & structured_results.keys():
                 call_name = next(iter(tools & structured_results.keys()))
-                args = structured_results[call_name]
+                args = values[call_name]
             elif "ConductResearch" in tools:
                 completed = any(
                     call["function"]["name"] == "ConductResearch"
@@ -92,6 +108,18 @@ def relay():
                 }],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
             }
+            if body.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for delta, reason in [(message, None), ({}, "stop")]:
+                    event = {"id": response["id"], "object": "chat.completion.chunk", "created": 1,
+                             "model": body["model"], "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+                    self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
             data = json.dumps(response).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -111,8 +139,10 @@ def relay():
 
 
 @pytest.mark.parametrize("method", ["function_calling", "json_schema"])
-def test_all_research_stages_use_relay(relay, monkeypatch, tmp_path, method):
+@pytest.mark.parametrize("review_failures", [0, 1])
+def test_all_research_stages_use_relay(relay, monkeypatch, tmp_path, method, review_failures):
     base_url, requests = relay
+    requests.review_failures = review_failures
     monkeypatch.setenv("OPENAI_API_KEY", "local-test-key")
     monkeypatch.setenv("GET_API_KEYS_FROM_CONFIG", "false")
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
@@ -144,7 +174,7 @@ def test_all_research_stages_use_relay(relay, monkeypatch, tmp_path, method):
         "search_api": "tavily",
         "max_structured_output_retries": 1,
         "artifacts_dir": str(tmp_path),
-        "max_quality_revisions": 0,
+        "max_quality_revisions": review_failures,
     }}
     result = asyncio.run(deep_researcher.ainvoke(
         {"messages": [{"role": "user", "content": "Compare coding agents."}]}, config,
@@ -155,7 +185,7 @@ def test_all_research_stages_use_relay(relay, monkeypatch, tmp_path, method):
     assert {body["model"] for _, _, body in requests} == {
         "relay-summary", "relay-research", "relay-compress", "relay-report",
     }
-    assert len(requests) == 10
+    assert len(requests) == 10 + 3 * review_failures
     assert all(path == "/v1/chat/completions" for path, _, _ in requests)
     assert all(auth == "Bearer local-test-key" for _, auth, _ in requests)
     assert any(body.get("tools") for _, _, body in requests)

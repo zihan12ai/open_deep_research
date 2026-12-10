@@ -132,6 +132,13 @@ class Configuration(BaseModel):
     quality_min_sources: int = Field(default=3, ge=1, le=30)
     max_quality_revisions: int = Field(default=1, ge=0, le=2)
     summary_timeout_seconds: float = Field(default=20, gt=0, le=120)
+    quality_search_reserve: int = Field(default=2, ge=0, le=20, description="Queries reserved for quality-driven supplementary research; at least one query remains for initial research")
+    stream_long_generations: bool = Field(default=True, description="Use streamed OpenAI-compatible calls for compression and report generation")
+    stream_idle_timeout_seconds: float = Field(default=90, gt=0, le=600)
+    stream_total_timeout_seconds: float = Field(default=300, gt=0, le=1800)
+    max_retry_delay_seconds: float = Field(default=120, gt=0, le=600)
+    supervisor_input_max_chars: int = Field(default=24000, ge=4000, le=200000)
+    report_findings_max_chars: int = Field(default=24000, ge=4000, le=200000)
     openai_base_url: Optional[str] = Field(
         default=None,
         description="Base URL for OpenAI-compatible models, including the /v1 path when required. Applies only to models prefixed with openai:.",

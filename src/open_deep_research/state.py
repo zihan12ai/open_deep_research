@@ -74,6 +74,7 @@ class AgentState(MessagesState):
     quality: dict
     quality_rounds: int
     research_iterations: int
+    research_phase: str
 
 class SupervisorState(TypedDict):
     """State for the supervisor that manages research tasks."""
@@ -81,6 +82,7 @@ class SupervisorState(TypedDict):
     supervisor_messages: Annotated[list[MessageLikeRepresentation], override_reducer]
     research_brief: str
     research_execution_id: str
+    research_phase: str
     notes: Annotated[list[str], override_reducer] = []
     research_iterations: int = 0
     raw_notes: Annotated[list[str], override_reducer] = []
