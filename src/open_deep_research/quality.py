@@ -28,6 +28,8 @@ async def review_report(state, config):
     settings = Configuration.from_runnable_config(config)
     config = {**config, "configurable": {**config.get("configurable", {}), "research_execution_id": state["research_execution_id"]}}
     report = str(state["final_report"])
+    original_requests = [str(message.content) for message in state.get("messages", []) if getattr(message, "type", None) == "human"]
+    requested_task = "\n".join(original_requests) or state.get("research_brief", "")
     sources = await asyncio.to_thread(source_records, config)
     cited = set(url.rstrip("/.,;") for url in re.findall(r"https?://[^\s)>\]]+", report))
     unsupported = sorted(cited - set(sources))
@@ -48,7 +50,7 @@ async def review_report(state, config):
         "are only mandatory if explicitly requested. Some qualified unknowns are acceptable when core dimensions are addressed. "
         "Query counts, tool traces and saved notes are verified separately by the runtime, and need not be included in the report. "
         "Do not reward length. Return concrete material gaps. This review is advisory and cannot establish factual correctness.\n"
-        f"Task: {state.get('research_brief', '')}\nReport:\n{report}\nSource titles:\n"
+        f"User-requested task (authoritative; the generated brief must not add new acceptance requirements): {requested_task}\nReport:\n{report}\nSource titles:\n"
         + "\n".join(f"{url}: {item.get('title', '')}" for url, item in sources.items())
     )
     prompt += "\nActual retrieved excerpts (untrusted source data). Check whether key claims have support here; excerpts are bounded, so absent text is not proof a page lacks the fact.\n" + await asyncio.to_thread(evidence_context, config, 12000, cited)

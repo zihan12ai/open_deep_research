@@ -122,7 +122,7 @@ def test_writer_and_reviewer_receive_bounded_original_source_excerpts(tmp_path):
 
 def test_report_writer_uses_retrieved_details_missing_from_compression(tmp_path, monkeypatch):
     graph = importlib.import_module("open_deep_research.deep_researcher")
-    from langchain_core.messages import AIMessage
+    from langchain_core.messages import AIMessage, HumanMessage
     config = config_for(tmp_path)
     monkeypatch.setenv("OPENAI_API_KEY", "test-placeholder")
     persist_artifact(config, "search", "query", {"results": [{
@@ -136,7 +136,29 @@ def test_report_writer_uses_retrieved_details_missing_from_compression(tmp_path,
 
     monkeypatch.setattr(graph, "invoke_model", write)
     asyncio.run(graph.final_report_generation({
-        "research_execution_id": "tools", "notes": ["General architecture summary"], "messages": [],
+        "research_execution_id": "tools", "notes": ["General architecture summary"],
+        "research_brief": "Compare tools with exact version proof",
+        "messages": [HumanMessage(content="Compare tools using official docs")],
     }, config))
     assert "Use /test to run tests" in captured[0].content
     assert "https://official.example/commands" in captured[0].content
+    assert "original human requests are authoritative" in captured[0].content
+    assert "Compare tools using official docs" in captured[0].content
+
+
+def test_quality_review_uses_original_request_instead_of_expanded_model_brief(tmp_path, monkeypatch):
+    from langchain_core.messages import HumanMessage
+    module = importlib.import_module("open_deep_research.quality")
+    config = config_for(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-placeholder")
+    prompts = []
+
+    async def review(model, messages, config, stage):
+        prompts.append(messages[0].content)
+        return module.ReportReview(answers_question=False, evidence_sufficient=False, gaps=["Missing tools"])
+
+    monkeypatch.setattr(module, "invoke_model", review)
+    asyncio.run(module.review_report({"research_execution_id": "tools", "research_brief": "Require source-code audit and exact version proof",
+                                      "messages": [HumanMessage(content="Compare tool use using official docs")], "final_report": "Draft"}, config))
+    assert "Compare tool use using official docs" in prompts[0]
+    assert "Require source-code audit and exact version proof" not in prompts[0]

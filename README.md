@@ -12,7 +12,7 @@
 - [笔试要求映射与验收步骤](docs/acceptance.md)
 - [真实研究报告与结果说明](examples/reports/README.md)
 - [研究质量改进与验证边界](docs/quality.md)
-- [研究质量改进与验证边界](docs/quality.md)
+- [长请求稳定性与验证](docs/long-requests.md)
 - [上游原始 README](README.upstream.md)
 
 题目要求实现一个可运行的最小版本：自主研究，调用搜索、资料读取和中间成果保存能力，考虑长任务故障与中断，支持执行过程分析，并划分岗位能力与公共基础能力。题目允许使用现有框架及 AI 编程工具，建议开发时间为 1–2 天。
@@ -25,8 +25,9 @@
 | Tavily 搜索及网页正文获取 | 已验证独立服务连通性 |
 | OpenAI 兼容中转站：自定义接口地址、模型名与密钥 | 已适配，覆盖研究、摘要、压缩和报告四类调用 |
 | 工具调用与结构化输出 | 已验证真实模型调用；支持 `json_schema` 和 `function_calling` |
-| 完整研究图 | 模拟测试通过；一次真实研究已生成报告，研究质量仍需改进，见[基线记录](docs/baseline.md) |
+| 完整研究图 | 真实搜索、阅读、补查及报告重写运行约 20 分钟；最终质量仍为部分完成，见[长请求记录](docs/long-requests.md) |
 | 调用时限、有限重试、明确的失败状态 | 已实现并使用超时、524、401 和取消进行故障注入验证 |
+| 长响应流式接收 | 压缩和报告区分空闲/总时限，保存草稿；实际超过 90 秒的生成正常结束 |
 | 研究资料与中间产物 | 搜索原文、工具返回、压缩前笔记和报告按执行 ID 保存到本地 |
 | Tavily 查询预算 | SQLite 原子计数，多个研究员共享查询额度 |
 | 读取网页与保存笔记 | Agent 可调用 `read_url`、`save_note`，校验来源并保存文件 |
@@ -100,8 +101,16 @@ GET_API_KEYS_FROM_CONFIG=false
 | `MAX_QUALITY_REVISIONS` | `1` | 质量不足且还有查询额度时，允许的补充研究轮数 |
 | `SUMMARY_TIMEOUT_SECONDS` | `20` | 单篇网页摘要时限；暂时性失败时使用明确标记的原文摘录 |
 | `QUALITY_SEARCH_RESERVE` | `2` | 初轮暂不使用、留给质量补查的查询额度；小预算至少保留 1 次初轮查询 |
+| `STREAM_LONG_GENERATIONS` | `true` | OpenAI 兼容接口的压缩与报告使用流式响应 |
+| `STREAM_IDLE_TIMEOUT_SECONDS` | `90` | 单次流式生成允许的最长无数据间隔，含等待首个片段 |
+| `STREAM_TOTAL_TIMEOUT_SECONDS` | `300` | 单次流式生成总时限，收到数据也不重置 |
+| `MAX_RETRY_DELAY_SECONDS` | `120` | 服务端 `Retry-After` 或 `retry_after` 退避时间上限 |
+| `SUPERVISOR_INPUT_MAX_CHARS` | `24000` | 发给主管的消息内容和工具参数字符上限，磁盘历史完整保留 |
+| `REPORT_FINDINGS_MAX_CHARS` | `24000` | 报告输入的研究汇总字符上限，另附限长原文证据 |
 
 SDK 内部重试已关闭，由应用统一决定是否重试。超时、429 和部分 5xx 可有限重试；401、无效参数或结构化解析错误直接失败。取消会向上传播。工具总时限可能先于内部调用的重试次数上限到达。
+
+压缩与报告的流式生成采用独立的空闲/总时限，持续输出时不会被普通调用的固定时限误杀。每隔约两秒原子保存 `generation-*.json` 草稿；只有带正常结束标记的完整结果才能复用和进入报告流程，断流或截断结果不发布为完成报告。重试重新生成当前阶段，不把新输出拼到半截旧文本上；已完成且输入相同的结果可跨进程复用。完整图恢复仍以已提交检查点为准，不宣称中断的模型请求能逐 token 续传。
 
 网页摘要是可降级步骤：单次暂时性失败后，记录失败并返回注明“未摘要”的原文摘录；鉴权和配置错误仍传播。恢复搜索工具时复用已保存的同查询结果，不重复占用逻辑查询额度。
 
@@ -168,7 +177,7 @@ uv run --locked langgraph dev --config langgraph.local.json --allow-blocking --n
 不使用真实模型或搜索密钥的回归测试：
 
 ```bash
-uv run --locked python -m pytest tests/test_openai_compatible.py tests/test_execution.py tests/test_runtime.py tests/test_research_tools.py -q
+uv run --locked python -m pytest tests/test_openai_compatible.py tests/test_execution.py tests/test_runtime.py tests/test_research_tools.py tests/test_streaming.py -q
 ```
 
 测试使用本地模拟 HTTP 中转接口和搜索结果，覆盖整个研究图，验证 524/401、超时、取消、并发预算、来源读取与笔记保存。运行器测试会真实强制结束独立 Python 进程，再从同一个 SQLite 检查点恢复嵌套研究，检查简报和搜索没有重做。

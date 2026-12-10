@@ -64,6 +64,7 @@ Guidelines:
 3. Avoid Unwarranted Assumptions
 - If the user has not provided a particular detail, do not invent one.
 - Instead, state the lack of specification and guide the researcher to treat it as flexible or accept all possible options.
+- Today's date is context, not a user-imposed evidence cutoff. Do not add mandatory publication dates, exact version proof, source-code audits, or extra deliverables unless the user requested them.
 
 4. Use the First Person
 - Phrase the request from the perspective of the user.

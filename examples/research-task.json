@@ -8,12 +8,17 @@
     "model_call_timeout_seconds": 90,
     "tool_call_timeout_seconds": 180,
     "max_structured_output_retries": 2,
-    "max_model_calls": 65,
-    "task_timeout_seconds": 1200,
+    "max_model_calls": 90,
+    "task_timeout_seconds": 1500,
     "compression_input_max_chars": 18000,
     "max_content_length": 16000,
     "research_model_max_tokens": 3000,
     "summarization_model_max_tokens": 1000,
     "compression_model_max_tokens": 2400,
-    "final_report_model_max_tokens": 4000
+    "final_report_model_max_tokens": 4000,
+    "stream_long_generations": true,
+    "stream_idle_timeout_seconds": 90,
+    "stream_total_timeout_seconds": 300,
+    "supervisor_input_max_chars": 24000,
+    "report_findings_max_chars": 24000
 }

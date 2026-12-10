@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+from email.utils import parsedate_to_datetime
 import sqlite3
 import time
 from pathlib import Path
@@ -130,7 +131,27 @@ def charge_model_call(config):
 def retryable(error):
     """Retry transient service failures, but never authentication or schema errors."""
     status = getattr(error, "status_code", None)
-    return isinstance(error, (TimeoutError, ConnectionError)) or status in {408, 429, 500, 502, 503, 504, 524} or type(error).__name__ in {"APIConnectionError", "APITimeoutError", "ConnectError", "ReadTimeout"}
+    return isinstance(error, (TimeoutError, ConnectionError)) or status in {408, 429, 500, 502, 503, 504, 524} or type(error).__name__ in {"APIConnectionError", "APITimeoutError", "ConnectError", "ReadTimeout", "RemoteProtocolError", "ReadError"}
+
+
+def retry_delay(error, attempt, maximum):
+    """Honor provider backoff advice, bounded by configuration and the task deadline."""
+    response = getattr(error, "response", None)
+    advice = response.headers.get("retry-after") if response is not None else None
+    body = getattr(error, "body", None)
+    if advice is None and isinstance(body, dict):
+        advice = body.get("retry_after")
+    if advice is not None:
+        try:
+            delay = float(advice)
+        except (TypeError, ValueError):
+            try:
+                delay = parsedate_to_datetime(str(advice)).timestamp() - time.time()
+            except (TypeError, ValueError, OverflowError):
+                delay = 0
+        if delay > 0:
+            return min(delay, maximum)
+    return min(2 ** (attempt - 1), maximum)
 
 
 async def bounded_call(operation, config, stage, *, attempts=None, timeout=None):
@@ -155,16 +176,31 @@ async def bounded_call(operation, config, stage, *, attempts=None, timeout=None)
             if attempt == limit or not retryable(error):
                 suffix = f" (HTTP {status})" if status else ""
                 raise ResearchExecutionError(f"{stage} failed after {attempt} attempt(s): {type(error).__name__}{suffix}") from error
-            await asyncio.sleep(min(2 ** (attempt - 1), 4))
+            delay = retry_delay(error, attempt, settings.max_retry_delay_seconds)
+            await asyncio.to_thread(persist_artifact, config, "retry", f"{stage}-{time.time_ns()}", {"stage": stage, "attempt": attempt, "delay_seconds": delay})
+            await asyncio.sleep(delay)
 
 
 async def invoke_model(model, messages, config, stage, **limits):
     """Invoke a model using the common deadline and retry policy."""
+    settings = Configuration.from_runnable_config(config)
+    streaming = settings.stream_long_generations and stage in {"compress_research", "final_report_generation"}
+    model_name = settings.compression_model if stage == "compress_research" else settings.final_report_model
+    streaming = streaming and model_name.startswith("openai:")
+    if streaming:
+        from open_deep_research.streaming import read_completed, receive_generation
+        completed = await read_completed(model, messages, config, stage)
+        if completed is not None:
+            return completed
     async def call():
         values = (config or {}).get("configurable", {})
         if values.get("research_execution_id") or values.get("thread_id"):
             await asyncio.to_thread(charge_model_call, config)
+        if streaming:
+            return await receive_generation(model, messages, config, stage)
         return await model.ainvoke(messages)
+    if streaming:
+        limits = {**limits, "timeout": settings.stream_total_timeout_seconds + 5}
     return await bounded_call(call, config, stage, **limits)
 
 
@@ -187,3 +223,60 @@ def compression_evidence(messages, max_chars):
     share = available // max(1, len(documents))
     excerpts = "\n\n".join(document[:max(0, share - 2)] for document in documents)
     return ("Sources:\n" + references + "\n\nEvidence:\n" + excerpts)[:max_chars]
+
+
+def bounded_history(messages, max_chars):
+    """Limit provider context without changing the durable transcript or tool protocol."""
+    fixed = sum(len(json.dumps(getattr(m, "tool_calls", []), ensure_ascii=False)) for m in messages)
+    if fixed >= max_chars:
+        raise ResearchExecutionError("Tool-call arguments exceed supervisor input budget")
+    contents = [str(m.content) for m in messages]
+    if sum(map(len, contents)) + fixed <= max_chars:
+        return list(messages)
+    remaining = max_chars - fixed
+    lengths = [0] * len(messages)
+    pending = set(range(len(messages)))
+    # Water-fill: short instructions keep all their space; long research results share the rest.
+    while pending and remaining > 0:
+        share = max(1, remaining // len(pending))
+        for index in sorted(pending):
+            extra = min(share, len(contents[index]) - lengths[index], remaining)
+            lengths[index] += extra
+            remaining -= extra
+            if lengths[index] == len(contents[index]):
+                pending.remove(index)
+    result = []
+    for message, text, limit in zip(messages, contents, lengths):
+        if len(text) > limit:
+            marker = "\n[Excerpt truncated; full evidence retained on disk]\n"
+            if limit > len(marker):
+                room = limit - len(marker)
+                text = text[:room * 3 // 4] + marker + text[-(room - room * 3 // 4):]
+            else:
+                text = text[:limit]
+        result.append(message.model_copy(update={"content": text}))
+    return result
+
+
+def close_pending_tool_calls(messages):
+    """Repair interrupted phase handoffs without fabricating research observations."""
+    from langchain_core.messages import ToolMessage
+    output = []
+    pending = {}
+
+    def acknowledge():
+        for identity, call in pending.items():
+            text = "Research phase completion acknowledged." if call["name"] == "ResearchComplete" else "This call was not executed before the phase ended; no research result is available from it."
+            output.append(ToolMessage(content=text, tool_call_id=identity, name=call["name"]))
+        pending.clear()
+
+    for message in messages:
+        if message.type != "tool":
+            acknowledge()
+        output.append(message)
+        for call in getattr(message, "tool_calls", []):
+            pending[call["id"]] = call
+        if message.type == "tool":
+            pending.pop(message.tool_call_id, None)
+    acknowledge()
+    return output
