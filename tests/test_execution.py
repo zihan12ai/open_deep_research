@@ -314,6 +314,33 @@ def test_saved_search_is_reused_after_failed_summary(config, monkeypatch):
     assert reserve_search_queries(config, 4) == 4
 
 
+def test_provider_query_rewriting_does_not_repeat_paid_search_on_replay(config, monkeypatch):
+    requested = "site:official.example tool commands"
+    calls = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def search(self, query, **kwargs):
+            calls.append(query)
+            return {"query": "tool commands", "results": [{"title": "Commands", "url": "https://official.example/docs", "content": "Details"}]}
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-placeholder")
+    monkeypatch.setattr(utils, "AsyncTavilyClient", Client)
+    first = asyncio.run(utils.tavily_search.ainvoke({"queries": [requested]}, config))
+    # Emulate an older artifact whose response query was saved without the request.
+    path = next(task_directory(config).glob("search-*.json"))
+    document = json.loads(path.read_text())
+    assert document["query"] == requested and document["provider_query"] == "tool commands"
+    document["query"] = document["provider_query"]
+    path.write_text(json.dumps(document))
+    replay = asyncio.run(utils.tavily_search.ainvoke({"queries": [requested]}, config))
+    assert first == replay
+    assert calls == [requested]
+    assert reserve_search_queries(config, 4) == 3
+
+
 def test_supervisor_queues_every_topic_with_bounded_concurrency(config, monkeypatch):
     state = {
         "research_execution_id": "test-run", "research_brief": "Compare agents", "research_iterations": 1,

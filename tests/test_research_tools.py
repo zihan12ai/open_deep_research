@@ -5,7 +5,7 @@ import importlib
 import json
 
 from open_deep_research.execution import persist_artifact, task_directory
-from open_deep_research.research_tools import evidence_context, read_url, save_note
+from open_deep_research.research_tools import evidence_context, read_url, save_note, saved_notes_context
 
 
 def config_for(tmp_path):
@@ -41,6 +41,25 @@ def test_read_and_note_tools_require_actual_sources_and_save_results(tmp_path, m
     assert json.loads(notes[0].read_text())["content"] == "Updated finding"
     note["source_urls"] = ["https://invented.example"]
     assert "Cannot save" in asyncio.run(save_note.ainvoke(note, config))
+    note["source_urls"] = []
+    assert "at least one" in asyncio.run(save_note.ainvoke(note, config))
+
+
+def test_saved_note_findings_reach_compression_and_bounded_writer_context(tmp_path):
+    from langchain_core.messages import ToolMessage
+    from open_deep_research.execution import compression_evidence
+    config = config_for(tmp_path)
+    url = "https://official.example/docs"
+    persist_artifact(config, "search", "source", {"results": [{"url": url}]})
+    observation = asyncio.run(save_note.ainvoke({"note_id": "mechanism", "content": "The selected file enters editing context. " * 80, "source_urls": [url]}, config))
+    compressed_input = compression_evidence([ToolMessage(content=observation, tool_call_id="saved")], 1000)
+    assert "selected file enters editing context" in compressed_input
+    persist_artifact(config, "note", "invalid", {"content": "Invented finding", "source_urls": ["https://invented.example"]})
+    context = saved_notes_context(config, 400)
+    assert len(context) <= 400
+    assert "selected file enters editing context" in context and url in context
+    assert "Invented finding" not in context
+    assert not saved_notes_context(config, 400, {"https://different.example"})
 
 
 def test_replayed_completed_tool_call_does_not_repeat_side_effect(tmp_path):
@@ -128,6 +147,7 @@ def test_report_writer_uses_retrieved_details_missing_from_compression(tmp_path,
     persist_artifact(config, "search", "query", {"results": [{
         "url": "https://official.example/commands", "title": "Commands", "content": "Use /test to run tests.",
     }]})
+    asyncio.run(save_note.ainvoke({"note_id": "key-detail", "content": "The command output can be shared with the next model step.", "source_urls": ["https://official.example/commands"]}, config))
     captured = []
 
     async def write(model, messages, config, stage):
@@ -144,6 +164,7 @@ def test_report_writer_uses_retrieved_details_missing_from_compression(tmp_path,
     assert "https://official.example/commands" in captured[0].content
     assert "original human requests are authoritative" in captured[0].content
     assert "Compare tools using official docs" in captured[0].content
+    assert "command output can be shared" in captured[0].content
 
 
 def test_quality_review_uses_original_request_instead_of_expanded_model_brief(tmp_path, monkeypatch):

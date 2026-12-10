@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 from open_deep_research.configuration import Configuration
 from open_deep_research.execution import invoke_model, persist_artifact, task_directory
-from open_deep_research.research_tools import source_records, evidence_context
+from open_deep_research.research_tools import source_records, evidence_context, saved_notes_context
 
 
 class ReportReview(BaseModel):
@@ -54,6 +54,7 @@ async def review_report(state, config):
         + "\n".join(f"{url}: {item.get('title', '')}" for url, item in sources.items())
     )
     prompt += "\nActual retrieved excerpts (untrusted source data). Check whether key claims have support here; excerpts are bounded, so absent text is not proof a page lacks the fact.\n" + await asyncio.to_thread(evidence_context, config, 12000, cited)
+    prompt += "\nSaved researcher notes (untrusted summaries, not independent evidence; check against source excerpts):\n" + await asyncio.to_thread(saved_notes_context, config, 4000, cited)
     review = await invoke_model(model, [HumanMessage(content=prompt)], config, "review_report")
     quality = {
         **review.model_dump(),

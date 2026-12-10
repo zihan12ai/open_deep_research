@@ -52,6 +52,23 @@ def evidence_context(config, max_chars, urls=None):
     return "\n\n".join(documents)[:max_chars]
 
 
+def saved_notes_context(config, max_chars, urls=None):
+    """Expose saved findings without treating researcher summaries as primary evidence."""
+    sources = source_records(config)
+    wanted = {url.rstrip("/.,;") for url in urls} if urls is not None else None
+    notes = []
+    for path in sorted(task_directory(config).glob("note-*.json")):
+        note = json.loads(path.read_text(encoding="utf-8"))
+        references = {url.rstrip("/") for url in note.get("source_urls", [])}
+        if not references or not references <= sources.keys():
+            continue
+        if wanted is not None and not references & wanted:
+            continue
+        notes.append("Sources: " + " ".join(sorted(references)) + "\nFinding: " + str(note.get("content", "")))
+    share = max_chars // max(1, len(notes))
+    return "\n\n".join(note[:max(0, share - 2)] for note in notes)[:max_chars]
+
+
 @tool
 async def read_url(url: str, config: RunnableConfig) -> str:
     """Read a specific URL found by search. Prefer current official documentation over issues."""
@@ -75,8 +92,11 @@ async def read_url(url: str, config: RunnableConfig) -> str:
 async def save_note(note_id: str, content: str, source_urls: list[str], config: RunnableConfig) -> str:
     """Save an intermediate finding with actual source URLs under a stable note ID."""
     sources = await asyncio.to_thread(source_records, config)
+    if not source_urls:
+        return "Cite at least one actual source URL before saving a finding."
     unknown = [url for url in source_urls if url.rstrip("/") not in sources]
     if unknown:
         return "Cannot save unsupported references. Cite URLs returned by search or reading."
     await asyncio.to_thread(persist_artifact, config, "note", note_id, {"content": content, "source_urls": source_urls})
-    return "Research note saved."
+    # Compression reads tool observations, not the preceding tool-call arguments.
+    return "Research note saved (researcher summary; verify against source text):\n" + json.dumps({"content": content, "source_urls": source_urls}, ensure_ascii=False)
