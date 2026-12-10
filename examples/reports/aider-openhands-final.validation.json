@@ -1,0 +1,75 @@
+{
+  "task_id": "0c8863f0912848d0ba9337150ea9f11c",
+  "prompt": "比较 Aider 和 OpenHands 的任务规划、工具使用、上下文管理，输出中文 Markdown 报告和对比表。优先 aider.chat 和 docs.openhands.dev 当前官方架构文档，至少三个来源；证据不足时如实说明。先以两个查询覆盖两个产品，按需读网页和保存笔记，最多八个查询。",
+  "status": "completed",
+  "elapsed_seconds": 385.953,
+  "error": null,
+  "model_attempts": 41,
+  "search_queries": 6,
+  "readings": 5,
+  "saved_notes": 2,
+  "report_sha256": "9a6fde05239667dca933daf540912abaaea66299cbc4e724699f679a1742ea12",
+  "settings": {
+    "max_search_queries": 8,
+    "quality_search_reserve": 2,
+    "max_model_calls": 90,
+    "task_timeout_seconds": 800.0,
+    "model_call_timeout_seconds": 90.0,
+    "stream_idle_timeout_seconds": 90.0,
+    "stream_total_timeout_seconds": 300.0
+  },
+  "streams": [
+    {
+      "stage": "final_report_generation",
+      "complete": true,
+      "first_chunk_seconds": 5.343,
+      "elapsed_seconds": 73.422,
+      "chunks": 2857,
+      "finish_reason": "stop"
+    },
+    {
+      "stage": "compress_research",
+      "complete": true,
+      "first_chunk_seconds": 5.921,
+      "elapsed_seconds": 71.109,
+      "chunks": 2852,
+      "finish_reason": "stop"
+    },
+    {
+      "stage": "compress_research",
+      "complete": true,
+      "first_chunk_seconds": 5.594,
+      "elapsed_seconds": 73.766,
+      "chunks": 3307,
+      "finish_reason": "stop"
+    }
+  ],
+  "quality": {
+    "answers_question": true,
+    "evidence_sufficient": true,
+    "gaps": [],
+    "cited_sources": 6,
+    "unsupported_urls": [],
+    "non_issue_source_count": 6,
+    "passed": true
+  },
+  "source_urls": [
+    "https://aider.chat/docs/index.html",
+    "https://aider.chat/docs/repomap.html",
+    "https://aider.chat/docs/repomap.html?ref=cms.llms.blog",
+    "https://aider.chat/docs/usage/commands.html",
+    "https://aider.chat/docs/usage/modes.html",
+    "https://docs.openhands.dev/openhands/usage/settings/llm-settings",
+    "https://docs.openhands.dev/sdk",
+    "https://docs.openhands.dev/sdk/arch/agent",
+    "https://docs.openhands.dev/sdk/guides/context-condenser",
+    "https://docs.openhands.dev/sdk/guides/context-condenser.md",
+    "https://gist.github.com/m0o0scar/bb012f36a09b551e786706dfa55cb401",
+    "https://github.com/Aider-AI/aider/blob/main/HISTORY.md",
+    "https://github.com/gso-bench/OpenHands/blob/main/openhands/runtime/README.md",
+    "https://github.com/liayan/aider-enhance/blob/main/architecture.md",
+    "https://www.datacamp.com/tutorial/openhands",
+    "https://www.openhands.dev/blog/agentic-swarm",
+    "https://www.pandastack.ai/blog/how-to-sandbox-openhands-agent-execution"
+  ]
+}

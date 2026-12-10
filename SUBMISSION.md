@@ -39,9 +39,10 @@ uv run --locked python -m pytest tests/test_openai_compatible.py tests/test_exec
 ## 已验证的设计与取舍
 
 - 真实模型与 Tavily 曾持续运行约 20 分钟，走完研究、阅读、初稿、质量反馈、补查和重写；五次压缩与两次报告流均正常结束。
+- 提交前独立复跑约 386 秒，实际 6 次查询、5 次网页读取、2 份笔记、41 次模型尝试，生成[最终报告](examples/reports/aider-openhands-final.md)。最终状态 `completed`，六个引用均在来源账本中，覆盖和证据检查通过；[验证摘要](examples/reports/aider-openhands-final.validation.json)保留实际用量、来源与报告校验值。
 - SQLite 检查点、稳定任务 ID、OS 进程锁和持久化预算支持单机恢复；完整模型结果可复用，半截输出不能当成完成报告。
 - 事件、来源原文、失败记录与中间成果可用于排查；岗位策略与通用运行、存储、预算机制分开。
-- 质量不足会标为 `partial`，不会伪装为 `completed`。已附的 20 分钟报告样例仍为部分完成，具体缺口及后续修复如实记录。
+- 质量不足会标为 `partial`，不会伪装为 `completed`。此前 20 分钟报告仍保留原始部分完成状态，用于展示缺口处理；最终样例与其分开保存，没有改写旧结果。
 - 当前没有分布式调度或多租户隔离；外部 API 至少一次执行，提交间隙中断可能重复调用；模型质量审查不能证明事实正确。
 
 ## 上游与本次工作

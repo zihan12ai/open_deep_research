@@ -70,6 +70,8 @@ uv run python -m pytest tests/test_openai_compatible.py tests/test_execution.py 
 
 长请求修复后的独立任务约 1226 秒走完初轮研究、初稿、质量反馈、两次预留查询补查、重写和最终审查；实际 8 次查询、15 次读取、4 份笔记、79 次模型尝试。五次压缩和两次报告流均正常结束，多次超过普通 90 秒调用时限。最终状态仍为 `partial`，报告已保存，Aider 工具机制证据仍有缺口。[完整记录](long-requests.md)包含运行结果与边界；不能仅据执行成功宣称研究质量验收通过。
 
+提交前修复笔记正文传递及搜索查询匹配后，再以独立任务复跑相同研究目标，约 **385.953 秒**，实际 6 次查询、5 次读取、2 份笔记、41 次模型尝试，最终 **completed**，六个引用均有实际来源，覆盖和证据审查通过。[最终报告](../examples/reports/aider-openhands-final.md)与[验证摘要](../examples/reports/aider-openhands-final.validation.json)保留原文及实际用量；旧任务状态未改动。提交版本的离线回归为 **58 项通过**。
+
 ## 实际限制
 
 - 仅支持本机进程和本地磁盘；没有分布式队列、多租户权限或跨机器恢复。

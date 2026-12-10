@@ -1,5 +1,9 @@
 # 真实运行示例
 
+优先查看提交前的[最终报告](aider-openhands-final.md)及[验证摘要](aider-openhands-final.validation.json)。任务 `0c8863f0912848d0ba9337150ea9f11c` 使用真实 `gpt-6.1-sol` 中转模型和 Tavily，约 **385.953 秒**，6 次查询、5 次读取、2 份笔记、41 次模型尝试，最终 **completed**。六个报告引用均在来源账本中，覆盖与证据审查通过。正文为模型输出原文，没有手动补写；模型审查不等同于逐项事实证明。
+
+以下保留此前的失败或部分完成样例，说明问题如何被发现和处理。
+
 [Aider 与 OpenHands 比较报告](aider-openhands.md)是实际模型和搜索调用生成的报告原文，没有手动补写研究结论。
 
 此次任务使用 `gpt-6.1-sol` 中转模型、Tavily、两个并行研究员，累计活动耗时约 491 秒，查询预算为 8。任务经历并发文件共享错误后从同一个 SQLite 检查点恢复，保存的来源包括 `aider.chat` 与 `docs.openhands.dev` 官方文档。
